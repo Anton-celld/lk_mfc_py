@@ -16,6 +16,8 @@ services:
     environment:
       # общий секрет с keycloak-auth-service (MFC_PORTAL_SSO_SECRET в его .env): подпись билета входа, не короче 32 байт
       MFC_PORTAL_SSO_SECRET: ${MFC_PORTAL_SSO_SECRET:-}
+      MFC_WORKSPACE_SSO: ${MFC_WORKSPACE_SSO:-false}
+      MFC_WORKSPACE_BFF_URL: ${MFC_WORKSPACE_BFF_URL:-http://keycloak-auth-service:3000}
       # обязателен и должен быть https (сервис не запустится без него); на стенде значение подставляет docker-compose.override.yml
       MFC_PUBLIC_URL: ${MFC_PUBLIC_URL:-}
       MFC_ONEC_BASE_URL: ${MFC_ONEC_BASE_URL:-}

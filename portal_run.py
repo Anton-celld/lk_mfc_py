@@ -33,6 +33,7 @@ def main():
     args = ap.parse_args()
     cfg = load(args.config)
     cfg.setdefault("portal", {})["enabled"] = True
+    cfg["workspace_sso"] = os.environ.get("MFC_WORKSPACE_SSO") == "true"
     cfg["demo"] = False
     # HTTPS обязателен: cookie сессии помечается Secure. Только для локального стенда: MFC_ALLOW_HTTP=true
     if not cfg.get("public_url", "").startswith("https://") and os.environ.get("MFC_ALLOW_HTTP") != "true":
