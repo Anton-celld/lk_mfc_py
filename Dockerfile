@@ -14,7 +14,7 @@ RUN pip install pytest pytest-asyncio
 COPY tests ./tests
 COPY pytest.ini ./
 # tests/test_lk.py и tests/e2e.py требуют mock1c, отсутствующий в архиве.
-CMD ["python", "-m", "pytest", "-q", "tests/test_portal_sso.py", "tests/test_staff_pages.py", "tests/test_gateway_auth.py", "tests/test_workspace_sso.py"]
+CMD ["python", "-m", "pytest", "-q", "tests/test_portal_sso.py", "tests/test_staff_pages.py", "tests/test_gateway_auth.py", "tests/test_workspace_sso.py", "tests/test_onec_soap.py", "tests/test_portalmfc.py"]
 
 FROM base AS runtime
 # настройки задаются переменными окружения (см. .env.example), config.json в образ не кладётся

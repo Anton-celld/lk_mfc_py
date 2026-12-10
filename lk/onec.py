@@ -160,6 +160,12 @@ def make_onec(cfg):
     if transport == "http":
         return OneC(cfg)
     if transport == "soap":
-        from .onec_soap import OneCSoap
-        return OneCSoap(cfg)
+        contract = str((cfg["onec"].get("soap") or {}).get("contract", "generic")).strip().lower()
+        if contract == "portalmfc":
+            from .onec_portalmfc import PortalMfc
+            return PortalMfc(cfg)
+        if contract == "generic":
+            from .onec_soap import OneCSoap
+            return OneCSoap(cfg)
+        raise ValueError("MFC_ONEC_SOAP_CONTRACT должен быть 'generic' или 'portalmfc'")
     raise ValueError("onec.transport должен быть 'http' или 'soap'")
