@@ -7,14 +7,14 @@ ARG WITH_SOAP=1
 RUN if [ "$WITH_SOAP" = "1" ]; then pip install -r requirements-soap.txt; else pip install -r requirements.txt; fi
 COPY lk ./lk
 COPY static ./static
-COPY portal_run.py ./
+COPY portal_run.py staff_run.py gateway_run.py ./
 
 FROM base AS test
 RUN pip install pytest pytest-asyncio
 COPY tests ./tests
 COPY pytest.ini ./
-# tests/test_lk.py и tests/e2e.py из архива требуют модуль mock1c, которого в нём нет: запускаются проверки входа из кабинета
-CMD ["python", "-m", "pytest", "-q", "tests/test_portal_sso.py"]
+# tests/test_lk.py и tests/e2e.py требуют mock1c, отсутствующий в архиве.
+CMD ["python", "-m", "pytest", "-q", "tests/test_portal_sso.py", "tests/test_staff_pages.py", "tests/test_gateway_auth.py"]
 
 FROM base AS runtime
 # настройки задаются переменными окружения (см. .env.example), config.json в образ не кладётся

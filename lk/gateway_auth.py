@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from pathlib import Path
+import unicodedata
 
 
 class GatewayError(Exception):
@@ -39,6 +39,30 @@ def obj(part):
         raise ValueError("bad object")
     return value
 
+def recordbook_key(value):
+    if not isinstance(value, str):
+        return None
+    value = unicodedata.normalize("NFKC", value.replace("№", "")).upper()
+    value = "".join(c for c in value if not c.isspace())
+    return value if 0 < len(value) <= 32 and all(
+        unicodedata.category(c)[0] in "LN" or c in "-/._" for c in value
+    ) else None
+
+
+def program_for_book(person, identifier):
+    key = recordbook_key(identifier)
+    programs = person.get("programs") if isinstance(person, dict) else None
+    if not key or not isinstance(programs, list):
+        raise GatewayError(409, "Не подтверждена выбранная зачётная книжка")
+    matches = [p for p in programs if isinstance(p, dict) and recordbook_key(p.get("book")) == key]
+    pid = matches[0].get("id") if len(matches) == 1 else None
+    if type(pid) not in (str, int) or not str(pid).strip() or len(str(pid)) > 128:
+        raise GatewayError(409, "Не подтверждена программа для выбранной зачётной книжки")
+    # Не используем один идентификатор программы для двух разных записей.
+    if sum(1 for p in programs if isinstance(p, dict) and str(p.get("id")) == str(pid)) != 1:
+        raise GatewayError(409, "Неоднозначная программа для выбранной зачётной книжки")
+    return str(pid)
+
 
 class GatewayAuth:
     def __init__(self, cfg):
@@ -52,10 +76,6 @@ class GatewayAuth:
         for r in self.rules:
             if not isinstance(r, dict) or not isinstance(r.get("active_role"), str) or r["active_role"] in ("student", "graduate", "test_student") or not isinstance(r.get("grant"), str) or not r["grant"].startswith("mfc-staff-") or r.get("role") not in ("staff", "admin") or r.get("identifier_type") not in ("tabnum", None) or (r["role"] == "staff" and r.get("identifier_type") != "tabnum"):
                 raise ValueError("invalid staff rule")
-        path = os.environ.get("MFC_GATEWAY_IDENTITY_MAP")
-        self.mapping = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=pairs) if path else {}
-        if not isinstance(self.mapping, dict):
-            raise ValueError("invalid identity map")
 
     def identity(self, token, *, now=None):
         try:
@@ -71,7 +91,8 @@ class GatewayAuth:
             p = obj(body)
             ts = int(time.time() if now is None else now)
             exp = p.get("exp")
-            if type(exp) is not int or not ts < exp <= ts + 310 or p.get("targetService") != self.target:
+            if (type(exp) is not int or not ts < exp <= ts + 310
+                    or p.get("targetService") != self.target or p.get("serviceName") != "api-gateway"):
                 raise ValueError()
             for k in ("iat","nbf"):
                 if k in p and (type(p[k]) is not int or p[k] > ts + (10 if k == "iat" else 0)):
@@ -92,22 +113,23 @@ class GatewayAuth:
             raise GatewayError(403, "Активная роль не подтверждена")
         valid = isinstance(identifier,str) and 0 < len(identifier) <= 128 and bool(identifier.strip()) and not any(ord(c)<32 or ord(c)==127 for c in identifier)
         if active == "student":
-            if kind != "recordbook" or not valid:
+            if kind != "recordbook" or not valid or not recordbook_key(identifier):
                 raise GatewayError(409, "Выберите зачётную книжку")
-            user_map = self.mapping.get(str(uid))
-            entry = user_map.get(identifier) if isinstance(user_map,dict) else None
-            if not isinstance(entry,dict):
-                raise GatewayError(409, "Не настроено сопоставление зачётки с 1С")
-            person, program = entry.get("person"), entry.get("program")
-            if not isinstance(person,str) or not re.fullmatch(r"[\w.-]{1,128}",person) or not isinstance(program,str) or not program or len(program)>128:
-                raise GatewayError(409, "Некорректное сопоставление с 1С")
-            return dict(person=person, program=program, role="student", name="Студент", user_id=uid, identifier=identifier)
-        matches = {(r["role"],r.get("identifier_type")) for r in self.rules if r["active_role"]==active and r["grant"] in roles}
+            person = p.get("mfcPersonId")
+            if not isinstance(person,str) or not re.fullmatch(r"[\w.-]{1,128}",person):
+                raise GatewayError(409, "Нет подтверждённой привязки к физлицу 1С")
+            return dict(person=person, role="student", name="Студент", user_id=uid, identifier=identifier)
+        eligible = [r for r in self.rules if r["active_role"] == active and r["grant"] in roles]
+        if not eligible:
+            raise GatewayError(403, "Нет полномочий МФЦ")
+        if kind == "tabnum" and valid:
+            scope = "tabnum"
+        elif kind in (None, "") and identifier in (None, ""):
+            scope = None
+        else:
+            raise GatewayError(409, "Выберите табельный номер")
+        matches = {r["role"] for r in eligible if r["identifier_type"] == scope}
         if len(matches)!=1:
             raise GatewayError(403, "Нет однозначно назначенных полномочий МФЦ")
-        role, required = next(iter(matches))
-        if required=="tabnum" and (kind!="tabnum" or not valid):
-            raise GatewayError(409, "Выберите табельный номер")
-        if required is None and (identifier not in (None,"") or kind not in (None,"")):
-            raise GatewayError(403, "Некорректный административный контекст")
+        role = next(iter(matches))
         return dict(person="portal:"+str(uid), role=role, name="Администратор" if role=="admin" else "Сотрудник", user_id=uid, identifier=identifier)

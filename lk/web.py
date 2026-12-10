@@ -10,7 +10,7 @@ from aiohttp import web
 
 from . import apps, catalog, kug, rules
 from .auth import Auth
-from .gateway_auth import GatewayAuth, GatewayError
+from .gateway_auth import GatewayAuth, GatewayError, program_for_book, recordbook_key
 from .catalog import LEVELS, STUDY_KINDS, Settings, clean_tpl
 from .db import DB, now
 from .egrul import Egrul
@@ -79,7 +79,17 @@ def make_app(cfg):
         if path == "/health":
             return await handler(r)
         try:
-            r["gateway_user"] = gateway.identity(r.headers.get("X-Service-Token"))
+            identity = gateway.identity(r.headers.get("X-Service-Token"))
+            if identity["role"] == "student" and path.startswith("/api/"):
+                # Для полномочий используем свежий ответ 1С, а не резервную копию карточки.
+                if not onec.configured:
+                    raise OneCUnavailable("Не настроен источник программ 1С")
+                person = await onec.person(identity["person"])
+                if person is None:
+                    raise OneCUnavailable("1С не вернула подтверждение программы")
+                identity["program"] = program_for_book(person, identity["identifier"])
+                r["gateway_person"] = person
+            r["gateway_user"] = identity
         except GatewayError as e:
             return J({"error": e.message}, e.status)
         resp = await handler(r)
@@ -210,10 +220,11 @@ def make_app(cfg):
             out["assistant_url"] = cfg.get("assistant_url") or ""
             return J(out)
         s = st.all()
-        p = await od.person(u["person"])
+        p = r["gateway_person"] if gateway_mode else await od.person(u["person"])
         progs = od.programs(p, s)
         if gateway_mode:
-            progs = [x for x in progs if str(x.get("id")) == u["program"] and str(x.get("book")) == u["identifier"]]
+            progs = [x for x in progs if str(x.get("id")) == u["program"]
+                     and recordbook_key(x.get("book")) == recordbook_key(u["identifier"])]
             if len(progs) != 1:
                 raise Denied("Не подтверждена выбранная зачётная книжка")
         for x in progs:     # у каждой программы (зачётной книжки) — свой набор услуг и свой подписант

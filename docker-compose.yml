@@ -15,7 +15,7 @@ services:
     restart: unless-stopped
     environment:
       # общий секрет с keycloak-auth-service (MFC_PORTAL_SSO_SECRET в его .env): подпись билета входа, не короче 32 байт
-      MFC_PORTAL_SSO_SECRET: ${MFC_PORTAL_SSO_SECRET:?MFC_PORTAL_SSO_SECRET is required (openssl rand -base64 48)}
+      MFC_PORTAL_SSO_SECRET: ${MFC_PORTAL_SSO_SECRET:-}
       # обязателен и должен быть https (сервис не запустится без него); на стенде значение подставляет docker-compose.override.yml
       MFC_PUBLIC_URL: ${MFC_PUBLIC_URL:-}
       MFC_ONEC_BASE_URL: ${MFC_ONEC_BASE_URL:-}
