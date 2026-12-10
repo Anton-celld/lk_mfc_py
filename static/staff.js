@@ -31,7 +31,38 @@ async function open(tab){
  try{const content=await ({orders,reviews,settings,kug,admin})[tab](signal);if(seq===revision&&me)panel.replaceChildren(content)}
  catch(e){if(e.name!=="AbortError"&&seq===revision&&me){panel.replaceChildren(el("p",e.message,"card"));msg(e.message,true)}}
 }
-function action(text,fn,cls){const b=el("button",text,cls);b.type="button";b.addEventListener("click",async()=>{b.disabled=true;try{await fn()}catch(e){if(me)msg(e.message,true)}finally{b.disabled=false}});return b}
+function action(text,fn,confirmFirst){
+ const b=el("button",text);b.type="button";
+ b.addEventListener("click",async()=>{
+  try{if(confirmFirst&&!await confirmFirst())return;b.disabled=true;await fn()}
+  catch(e){if(me)msg(e.message,true)}
+  finally{b.disabled=false}
+ });
+ return b;
+}
+function requestConfirmation(title,acceptText,signal){
+ if(signal.aborted)return Promise.resolve(false);
+ const dialog=el("dialog",null,"confirmation"),heading=el("h2",title);
+ heading.id="staff-confirm-title";
+ dialog.setAttribute("aria-labelledby",heading.id);
+ const buttons=el("div",null,"confirmation-actions");
+ const cancel=el("button","Отмена"),accept=el("button",acceptText,"primary");
+ cancel.type=accept.type="button";cancel.autofocus=true;
+ buttons.append(cancel,accept);dialog.append(heading,buttons);
+ return new Promise((resolve,reject)=>{
+  const dismiss=()=>dialog.close();
+  cancel.addEventListener("click",dismiss);
+  accept.addEventListener("click",()=>dialog.close("confirmed"));
+  dialog.addEventListener("close",()=>{
+   signal.removeEventListener("abort",dismiss);
+   dialog.remove();
+   resolve(!signal.aborted&&dialog.returnValue==="confirmed");
+  },{once:true});
+  document.body.append(dialog);
+  try{dialog.showModal()}catch(e){dialog.remove();reject(e);return}
+  signal.addEventListener("abort",dismiss,{once:true});
+ });
+}
 function field(name,input){const label=el("label",name);label.append(input);return label}
 function select(items){const s=el("select");for(const [v,t] of items){const o=el("option",t);o.value=v;s.append(o)}return s}
 function card(title){const c=el("div",null,"card");if(title)c.append(el("h2",title));return c}
@@ -43,14 +74,20 @@ async function orders(signal){
  const submit=el("button","Найти","primary");submit.type="submit";const body=card("Реестр заявок");
  let queryVersion=0;
  const refresh=async()=>{const v=++queryVersion;const params=new URLSearchParams({q:q.value.trim(),status:status.value,svc:svc.value.trim()});const data=await api("staff/orders?"+params,{signal});if(signal.aborted||v!==queryVersion)return;const items=data.items||[];body.replaceChildren(el("h2","Реестр заявок"),el("p","Показано: "+items.length+" (до 300 последних записей)","muted"),table(["Номер","Услуга","Статус","Создана","Обновлена","Обмен с 1С","Комментарий"],items.map(o=>[o.onec_number||o.id,o.title,badge(o.status_text||o.status,o.status),o.created,o.updated,badge(({sent:"Передано",queued:"В очереди",error:"Ошибка"})[o.sync]||o.sync,o.sync),el("div",o.comment||"—","detail")])));};
- bar.append(field("Поиск",q),field("Статус",status),field("Услуга",svc),submit,action("Обновить",refresh),action("Синхронизация 1С",async()=>{if(!confirm("Запустить обмен заявками с 1С?"))return;const r=await api("staff/sync",{method:"POST",json:{}});if(signal.aborted)return;await refresh();msg("Отправлено: "+r.sent+" · обновлено: "+r.changed)}));
+ const sync=action("Синхронизация 1С",async()=>{
+  const r=await api("staff/sync",{method:"POST",json:{}});
+  if(signal.aborted)return;
+  await refresh();
+  if(!signal.aborted)msg("Отправлено: "+r.sent+" · обновлено: "+r.changed);
+ },()=>requestConfirmation("Запустить обмен заявками с 1С?","Запустить",signal));
+ bar.append(field("Поиск",q),field("Статус",status),field("Услуга",svc),submit,action("Обновить",refresh),sync);
  bar.addEventListener("submit",async e=>{e.preventDefault();try{await refresh()}catch(e){if(!signal.aborted)msg(e.message,true)}});root.append(bar,body);await refresh();return root;
 }
 async function reviews(signal){const r=await api("staff/reviews",{signal}),root=el("div"),metrics=el("div",null,"cards");for(const [label,val] of [["Средняя оценка",r.avg??"—"],["Отзывов",r.n??0]]){const c=card(label);c.append(el("div",val,"metric"));metrics.append(c)}root.append(metrics);const c=card("Отзывы по услугам");c.append(table(["Заявка","Услуга","Оценка","Отзыв","Дата"],(r.items||[]).map(x=>[x.id,x.title,x.rating,el("div",x.review||"—","detail"),x.review_at])));root.append(c);return root}
 const numeric={limit:["Лимит заявок",1,3],keep_days:["Дней до архива",0,90],need_days:["Рабочих дней на исправление",0,10],income_days:["Дней для справок о доходах",0,7]};
 async function settings(signal){const r=await api("staff/settings",{signal}),root=el("div"),c=card("Параметры работы");c.append(table(["Настройка","Значение"],Object.entries(numeric).map(([k,v])=>[v[0],r.settings?.[k]])));root.append(c);const catalog=card("Каталог услуг");catalog.append(table(["Код","Услуга","Категория","Доступ"],(r.services||[]).map(s=>[s.id,s.t,s.g,(s.levels||[]).join(", ")])));root.append(catalog);return root}
-async function kug(signal){const r=await api("staff/kug",{signal}),root=el("div"),c=card("Загруженный график");c.append(el("p",r.file?"Файл: "+r.file+" · строк: "+r.rows+" · групп: "+Object.keys(r.groups||{}).length:"График пока не загружен"));const a=el("a","Скачать шаблон XLSX");a.href="./api/staff/kug/template";c.append(a);root.append(c);const rows=Object.entries(r.groups||{}).map(([k,v])=>[k,el("div",JSON.stringify(v),"detail")]);const group=card("Группы");group.append(table(["Группа","График"],rows));root.append(group);if(me.role==="admin"){const upload=card("Загрузка графика"),form=el("form",null,"toolbar"),file=el("input");file.type="file";file.accept=".xlsx,.csv";file.required=true;const b=el("button","Загрузить","primary");form.append(field("Файл XLSX или CSV",file),b);form.addEventListener("submit",async e=>{e.preventDefault();if(!file.files[0]||!confirm("Заменить текущий учебный график?"))return;b.disabled=true;try{const data=new FormData();data.append("files",file.files[0]);const result=await api("staff/kug",{method:"POST",form:data});if(signal.aborted)return;await open(active);msg("Загружено строк: "+result.rows+" · групп: "+result.groups+" · предупреждений: "+(result.warn_total||0))}catch(e){msg(e.message,true)}finally{b.disabled=false}});upload.append(form);root.prepend(upload)}return root}
+async function kug(signal){const r=await api("staff/kug",{signal}),root=el("div"),c=card("Загруженный график");c.append(el("p",r.file?"Файл: "+r.file+" · строк: "+r.rows+" · групп: "+Object.keys(r.groups||{}).length:"График пока не загружен"));const a=el("a","Скачать шаблон XLSX");a.href="./api/staff/kug/template";c.append(a);root.append(c);const rows=Object.entries(r.groups||{}).map(([k,v])=>[k,el("div",JSON.stringify(v),"detail")]);const group=card("Группы");group.append(table(["Группа","График"],rows));root.append(group);if(me.role==="admin"){const upload=card("Загрузка графика"),form=el("form",null,"toolbar"),file=el("input");file.type="file";file.accept=".xlsx,.csv";file.required=true;const b=el("button","Загрузить","primary");form.append(field("Файл XLSX или CSV",file),b);form.addEventListener("submit",async e=>{e.preventDefault();const selected=file.files[0];if(!selected)return;try{if(!await requestConfirmation("Заменить текущий учебный график?","Заменить",signal))return;b.disabled=true;const data=new FormData();data.append("files",selected);const result=await api("staff/kug",{method:"POST",form:data});if(signal.aborted)return;await open(active);msg("Загружено строк: "+result.rows+" · групп: "+result.groups+" · предупреждений: "+(result.warn_total||0))}catch(e){msg(e.message,true)}finally{b.disabled=false}});upload.append(form);root.prepend(upload)}return root}
 async function admin(signal){const r=await api("staff/settings",{signal});if(!r.can_edit)throw Error("Требуются права администратора");const root=el("div"),c=card("Параметры МФЦ"),grid=el("div",null,"settings-grid");for(const [key,[label,min,max]] of Object.entries(numeric)){const f=el("form"),input=el("input");input.type="number";input.required=true;input.min=min;input.max=max;input.step=1;input.value=r.settings[key];const b=el("button","Сохранить");f.append(field(label,input),b);f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;try{if(!input.checkValidity())return;await api("staff/settings",{method:"POST",json:{key,value:Number(input.value)}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});grid.append(f)}c.append(grid);root.append(c);
  const advanced=card("Расширенные настройки"),g=el("div",null,"settings-grid");advanced.append(el("p","Редактирование JSON для опытного администратора. Изменения применяются к каталогу и формам студентов; проверяйте данные перед сохранением.","muted"));
- for(const [key,label] of Object.entries({access:"Доступность услуг",signers:"Подписанты",forms:"Шаблоны заявлений",extra:"Дополнительные заявления",holidays:"Нерабочие дни"})){const f=el("form"),area=el("textarea");area.value=JSON.stringify(r.settings[key],null,2);const b=el("button","Сохранить");f.append(field(label,area),b);f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;try{const value=JSON.parse(area.value);if(!confirm("Применить изменения: "+label+"?"))return;await api("staff/settings",{method:"POST",json:{key,value}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});g.append(f)}advanced.append(g);root.append(advanced);const k=card("Календарный учебный график");k.append(action("Перейти к загрузке КУГ",()=>open("kug")));root.append(k);return root}
+ for(const [key,label] of Object.entries({access:"Доступность услуг",signers:"Подписанты",forms:"Шаблоны заявлений",extra:"Дополнительные заявления",holidays:"Нерабочие дни"})){const f=el("form"),area=el("textarea");area.value=JSON.stringify(r.settings[key],null,2);const b=el("button","Сохранить");f.append(field(label,area),b);f.addEventListener("submit",async e=>{e.preventDefault();try{const value=JSON.parse(area.value);if(!await requestConfirmation("Применить изменения: "+label+"?","Применить",signal))return;b.disabled=true;await api("staff/settings",{method:"POST",json:{key,value}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});g.append(f)}advanced.append(g);root.append(advanced);const k=card("Календарный учебный график");k.append(action("Перейти к загрузке КУГ",()=>open("kug")));root.append(k);return root}
 (async()=>{try{me=await api("me");showWorkspace()}catch(e){setLogin(e.status===401?"":e.message)}})();
