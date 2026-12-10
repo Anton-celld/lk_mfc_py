@@ -60,6 +60,7 @@ async def mw(request, handler):
 
 def make_app(cfg):
     portal_mode = bool(cfg.get("portal", {}).get("enabled"))
+    staff_only = bool(cfg.get("staff_only")) and not portal_mode
     db = DB(cfg["data_dir"])
     onec = make_onec(cfg)
     st = Settings(db)
@@ -76,6 +77,8 @@ def make_app(cfg):
             raise web.HTTPUnauthorized(text=json.dumps({"error": "Войдите в личный кабинет"}), content_type="application/json")
         if portal_mode and u["role"] != "student":
             raise web.HTTPForbidden(text=json.dumps({"error": "Раздел доступен только студентам"}), content_type="application/json")
+        if staff_only and u["role"] not in ("staff", "admin"):
+            raise web.HTTPForbidden(text=json.dumps({"error": "Раздел только для сотрудников"}), content_type="application/json")
         if roles and u["role"] not in roles:
             raise web.HTTPForbidden(text=json.dumps({"error": "Нет доступа"}), content_type="application/json")
         return u
@@ -91,6 +94,8 @@ def make_app(cfg):
         if not u:
             return web.Response(text=f"<!doctype html><meta charset=utf-8><p>{err}. <a href='./'>Войти по логину</a></p>",
                                 content_type="text/html", status=403)
+        if staff_only and u["role"] not in ("staff", "admin"):
+            raise web.HTTPForbidden(text="Раздел только для сотрудников")
         resp = web.HTTPFound("./staff" if u["role"] in ("staff", "admin") else "./")
         set_cookie(resp, auth.start(u, _ip(r)))
         db.audit(u["person"], u["role"], "login", "по ссылке из 1С", _ip(r))
@@ -141,6 +146,8 @@ def make_app(cfg):
         u, err = await auth.login(b.get("login"), b.get("password"), _ip(r))
         if not u:
             return J({"error": err}, 401)
+        if staff_only and u["role"] not in ("staff", "admin"):
+            return J({"error": "Раздел только для сотрудников"}, 403)
         if u["role"] == "student":
             try:
                 await od.person(u["person"])   # запасная копия данных из 1С — на случай, если 1С ненадолго недоступна
@@ -401,8 +408,12 @@ def make_app(cfg):
         return J({"ok": True, "onec": onec.configured, "queue": q, "demo": bool(cfg.get("demo"))})
 
     R = app.router
-    R.add_get("/", await_page("index.html"))
+    R.add_get("/", await_page("staff.html" if staff_only else "index.html"))
     if not portal_mode:
+        async def admin_page(r):
+            user(r, ("admin",))
+            return await await_page("staff.html")(r)
+        R.add_get("/admin", admin_page)
         R.add_get("/staff", await_page("staff.html"))
         R.add_get("/enter", enter)
     else:
@@ -447,7 +458,8 @@ def make_app(cfg):
                 try:
                     if n % max(1, cfg["auth"]["import_every_min"] * 60 // cfg["onec"]["sync_every_sec"]) == 0:
                         await auth.import_accounts()
-                    await od.sync()
+                    if not staff_only or cfg.get("staff_background_sync", False):
+                        await od.sync()
                 except Exception:  # noqa
                     log.exception("sync")
                 n += 1
