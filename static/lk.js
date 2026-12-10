@@ -78,7 +78,7 @@ const mfcContacts=()=>`<a href="mailto:${MFC.email}">${MFC.email}</a>, <a href="
 const progLabel=x=>(x.book?"Зачётная книжка № "+x.book+" — ":"")+[`${x.code||""} ${x.name||""}`.trim(),x.form?x.form.replace(/ой$/,"ая")+" форма":"",x.course?x.course+" курс":""].filter(Boolean).join(", ");
 
 async function boot(){
-  try{ME=await api("api/me");if(ME.status)Object.assign(ST,ME.status);if(ME.flows)Object.assign(FLOW,ME.flows)}catch(e){if(e.status!==401){(document.getElementById("mfcApp")||document.body).innerHTML=`<p class="empty">${esc(e.message)}</p>`}return}
+  try{ME=await api("api/me");if(ME.gateway&&$("#logout"))$("#logout").hidden=true;if(ME.status)Object.assign(ST,ME.status);if(ME.flows)Object.assign(FLOW,ME.flows)}catch(e){if(e.status!==401){(document.getElementById("mfcApp")||document.body).innerHTML=`<p class="empty">${esc(e.message)}</p>`}return}
   if(ME.role!=="student"){return}
   await reload();render();if($("#vLogin"))$("#vLogin").hidden=true;$("#vApp").hidden=false;
   clearInterval(boot.t);boot.t=setInterval(async()=>{await reload();if(!formState&&$("#sheet").hidden)render();else renderTop()},60000)}

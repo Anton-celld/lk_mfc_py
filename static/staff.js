@@ -2,10 +2,12 @@
 const $=id=>document.getElementById(id);
 let me=null,active="",revision=0,abort=null;
 const panel=$("panel");
+const GATEWAY=document.body.dataset.gateway==="true";
+if(GATEWAY){$("login-form").hidden=true;$("logout").hidden=true;}
 const titles={orders:"Заявки",reviews:"Отзывы",settings:"Настройки",kug:"Календарный учебный график",admin:"Администрирование"};
 function el(tag,text,cls){const node=document.createElement(tag);if(text!=null)node.textContent=String(text);if(cls)node.className=cls;return node}
 function msg(text="",error=false){$("notice").textContent=text;$("notice").classList.toggle("error",error)}
-function setLogin(error=""){revision++;abort?.abort();me=null;panel.replaceChildren();$("workspace").hidden=true;$("login").hidden=false;$("login-error").textContent=error}
+function setLogin(error=""){revision++;abort?.abort();me=null;panel.replaceChildren();$("workspace").hidden=true;$("login").hidden=false;$("login-error").textContent=GATEWAY?(error||"Откройте МФЦ из единого кабинета университета."):error}
 async function api(path,{method="GET",json,form,signal}={}){
  const headers={"X-LK":"1"};let body=form;if(json!==undefined){headers["Content-Type"]="application/json";body=JSON.stringify(json)}
  const res=await fetch("./api/"+path,{method,headers,body,signal,credentials:"same-origin",cache:"no-store"});
