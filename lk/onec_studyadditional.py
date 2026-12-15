@@ -137,13 +137,13 @@ class StudyAdditional(OneCSoap):
         overrides = self.settings.db.setting("inquiry_type_uids") if self.settings is not None else None
         if not isinstance(overrides, Mapping):
             overrides = {}
-        if key in overrides:
+        if key in overrides and overrides[key]:
             uid = valid_uid(overrides[key])
             matches = {t.uid for t in types if t.uid == uid}
-        elif key in self.uids:
+        elif key not in overrides and key in self.uids:
             uid = valid_uid(self.uids[key])
             matches = {t.uid for t in types if t.uid == uid}
-        elif key in self.codes:
+        elif key not in overrides and key in self.codes:
             code = self.codes[key].strip()
             matches = {t.uid for t in types if t.code and t.code == code}
         elif key in _PREDEFINED:
