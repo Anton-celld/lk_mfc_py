@@ -490,7 +490,10 @@ def make_app(cfg):
         if r.method == "POST":
             if r.content_type != "application/json" or r.content_length is None or r.content_length > 1024:
                 return J({"error": "Проверьте формат запроса."}, 400)
-            body = await r.json()
+            try:
+                body = await r.json()
+            except (ValueError, UnicodeError):
+                return J({"error": "Некорректный JSON."}, 400)
             if not isinstance(body, dict) or set(body) != {"program", "service", "uid"}:
                 return J({"error": "Проверьте поля запроса."}, 422)
             program, service = str(body["program"]).strip(), str(body["service"])
