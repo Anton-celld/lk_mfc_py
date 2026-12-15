@@ -4,17 +4,19 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
 from . import apps, catalog, kug, rules
 from .auth import Auth
+from .gateway_auth import GatewayAuth, GatewayError, program_for_book, recordbook_key
 from .catalog import LEVELS, STUDY_KINDS, Settings, clean_tpl
 from .db import DB, now
 from .egrul import Egrul
 from .onec import make_onec, OneCError, OneCUnavailable
 from .orders import Denied, Invalid, Orders
+from .workspace_auth import BINDING_COOKIE, COOKIE as WORKSPACE_COOKIE, WorkspaceAuth, workspace_http
 
 log = logging.getLogger("lk.web")
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -60,25 +62,86 @@ async def mw(request, handler):
 
 def make_app(cfg):
     portal_mode = bool(cfg.get("portal", {}).get("enabled"))
+    staff_only = bool(cfg.get("staff_only")) and not portal_mode
+    gateway_mode = bool(cfg.get("gateway", {}).get("enabled"))
+    workspace_mode = bool(cfg.get("workspace_sso"))
+    scoped_mode = gateway_mode or workspace_mode
+    if gateway_mode and (portal_mode or staff_only or cfg.get("demo")):
+        raise ValueError("Gateway SSO cannot be combined with legacy authentication")
+    if workspace_mode and (not portal_mode or gateway_mode or cfg.get("demo")):
+        raise ValueError("Workspace SSO requires portal authentication without Gateway SSO or demo")
+    gateway = GatewayAuth(cfg["gateway"]) if gateway_mode else None
+    workspace = WorkspaceAuth() if workspace_mode else None
+    public = urlsplit(cfg.get("public_url") or "")
+    public_origin = f"{public.scheme}://{public.netloc}"
     db = DB(cfg["data_dir"])
     onec = make_onec(cfg)
     st = Settings(db)
     eg = Egrul(cfg, db)
     auth = Auth(cfg, db, onec)
     od = Orders(cfg, db, st, onec, eg)
-    app = web.Application(middlewares=[mw], client_max_size=(max(cfg["uploads"]["max_total_mb"], 10) + 2) * 1024 * 1024)
+    @web.middleware
+    async def scoped_mw(r, handler):
+        base = (cfg.get("base_path") or "").rstrip("/")
+        path = r.path[len(base):] if base and r.path.startswith(base + "/") else r.path
+        if path == "/health" or (workspace_mode and path == "/portal-exchange" and r.method == "POST"):
+            return await handler(r)
+        try:
+            if workspace:
+                identity = await workspace.identity(r.app["workspace_http"], r.cookies.get(WORKSPACE_COOKIE),
+                                                    r.cookies.get(BINDING_COOKIE))
+            else:
+                identity = gateway.identity(r.headers.get("X-Service-Token"))
+            if identity["role"] == "student" and path.startswith("/api/"):
+                # Для полномочий используем свежий ответ 1С, а не резервную копию карточки.
+                if not onec.configured:
+                    raise OneCUnavailable("Не настроен источник программ 1С")
+                person = await onec.person(identity["person"])
+                if person is None:
+                    raise OneCUnavailable("1С не вернула подтверждение программы")
+                identity["program"] = program_for_book(person, identity["identifier"])
+                r["gateway_person"] = person
+            r["gateway_user"] = identity
+        except GatewayError as e:
+            return J({"error": e.message}, e.status)
+        resp = await handler(r)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    app = web.Application(middlewares=[mw, scoped_mw] if scoped_mode else [mw], client_max_size=(max(cfg["uploads"]["max_total_mb"], 10) + 2) * 1024 * 1024)
     app.update(cfg=cfg, db=db, onec=onec, settings=st, auth=auth, orders=od)
+    if workspace_mode:
+        app.cleanup_ctx.append(workspace_http)
     cookie_path = (cfg.get("base_path") or "").rstrip("/") + "/"
 
     def user(r, roles=None):
-        u = auth.check(r.cookies.get(COOKIE))
+        u = r.get("gateway_user") if scoped_mode else auth.check(r.cookies.get(COOKIE))
         if not u:
             raise web.HTTPUnauthorized(text=json.dumps({"error": "Войдите в личный кабинет"}), content_type="application/json")
-        if portal_mode and u["role"] != "student":
+        if portal_mode and not workspace_mode and u["role"] != "student":
             raise web.HTTPForbidden(text=json.dumps({"error": "Раздел доступен только студентам"}), content_type="application/json")
+        if staff_only and u["role"] not in ("staff", "admin"):
+            raise web.HTTPForbidden(text=json.dumps({"error": "Раздел только для сотрудников"}), content_type="application/json")
         if roles and u["role"] not in roles:
             raise web.HTTPForbidden(text=json.dumps({"error": "Нет доступа"}), content_type="application/json")
+        if scoped_mode and u["role"] == "student" and r.match_info.get("id"):
+            if not db.q("SELECT id FROM orders WHERE id=? AND person=? AND program=?", (int(r.match_info["id"]), u["person"], u["program"]), one=True):
+                raise Denied("Заявка не найдена в выбранной зачётной книжке")
         return u
+
+    def program_scope(u, requested=None):
+        if not scoped_mode:
+            return requested
+        if u["role"] != "student" or (requested not in (None, "") and str(requested) != u["program"]):
+            raise Denied("Выберите корректную зачётную книжку")
+        return u["program"]
+
+    def scoped(u, payload):
+        if not scoped_mode:
+            return payload
+        if not isinstance(payload, dict):
+            raise Invalid({"program": "Некорректная заявка"})
+        return dict(payload, program=program_scope(u, payload.get("program")))
 
     def set_cookie(resp, tok):
         resp.set_cookie(COOKIE, tok, httponly=True, samesite="Lax", path=cookie_path,
@@ -91,6 +154,8 @@ def make_app(cfg):
         if not u:
             return web.Response(text=f"<!doctype html><meta charset=utf-8><p>{err}. <a href='./'>Войти по логину</a></p>",
                                 content_type="text/html", status=403)
+        if staff_only and u["role"] not in ("staff", "admin"):
+            raise web.HTTPForbidden(text="Раздел только для сотрудников")
         resp = web.HTTPFound("./staff" if u["role"] in ("staff", "admin") else "./")
         set_cookie(resp, auth.start(u, _ip(r)))
         db.audit(u["person"], u["role"], "login", "по ссылке из 1С", _ip(r))
@@ -121,10 +186,26 @@ def make_app(cfg):
             raise web.HTTPNotFound()
         if not r.headers.get("X-Requested-With"):
             return J({"error": "Запрос отклонён"}, 403)
-        from .portal_sso import SSOError, verify_and_consume
         head = r.headers.get("Authorization", "")
+        ticket = head[7:].strip() if head[:7].lower() == "bearer " else ""
+        if workspace:
+            origin = r.headers.get("Origin")
+            if origin and origin != public_origin:
+                return J({"error": "Запрос отклонён"}, 403)
+            try:
+                identity, token, ttl = await workspace.exchange(r.app["workspace_http"], ticket,
+                                                               r.cookies.get(BINDING_COOKIE))
+            except GatewayError as e:
+                return J({"error": e.message}, e.status)
+            db.audit(identity["person"], identity["role"], "portal_sso", "exchange", _ip(r))
+            resp = J({"ok": True})
+            resp.headers["Cache-Control"] = "no-store"
+            resp.set_cookie(WORKSPACE_COOKIE, token, httponly=True, samesite="Lax", path=cookie_path,
+                            secure=public.scheme == "https", max_age=ttl)
+            return resp
+        from .portal_sso import SSOError, verify_and_consume
         try:
-            identity = verify_and_consume(head[7:].strip() if head[:7].lower() == "bearer " else "", cfg, db)
+            identity = verify_and_consume(ticket, cfg, db)
         except SSOError as e:
             log.warning("Portal SSO refused: %s", e)
             return J({"error": "Недействительный или просроченный билет входа"}, 403)
@@ -141,6 +222,8 @@ def make_app(cfg):
         u, err = await auth.login(b.get("login"), b.get("password"), _ip(r))
         if not u:
             return J({"error": err}, 401)
+        if staff_only and u["role"] not in ("staff", "admin"):
+            return J({"error": "Раздел только для сотрудников"}, 403)
         if u["role"] == "student":
             try:
                 await od.person(u["person"])   # запасная копия данных из 1С — на случай, если 1С ненадолго недоступна
@@ -161,12 +244,19 @@ def make_app(cfg):
         u = user(r)
         out = {"role": u["role"], "name": u["name"], "demo": bool(cfg.get("demo")),
                "status": {k: list(v) for k, v in catalog.STATUS.items()}, "flows": catalog.FLOWS}
+        if scoped_mode:
+            out["gateway"] = True
         if u["role"] in ("staff", "admin"):
             out["assistant_url"] = cfg.get("assistant_url") or ""
             return J(out)
         s = st.all()
-        p = await od.person(u["person"])
+        p = r["gateway_person"] if scoped_mode else await od.person(u["person"])
         progs = od.programs(p, s)
+        if scoped_mode:
+            progs = [x for x in progs if str(x.get("id")) == u["program"]
+                     and recordbook_key(x.get("book")) == recordbook_key(u["identifier"])]
+            if len(progs) != 1:
+                raise Denied("Не подтверждена выбранная зачётная книжка")
         for x in progs:     # у каждой программы (зачётной книжки) — свой набор услуг и свой подписант
             x["services"] = [c["id"] for c in st.for_student(p, x, s)]
             x["kinds"] = catalog.study_kinds(x["level"])
@@ -186,9 +276,10 @@ def make_app(cfg):
     # ---------------- студент ----------------
     async def prikazy(r):
         u = user(r, ("student",))
-        p, _ = await od.program(u["person"], r.query.get("program"))
+        prog = program_scope(u, r.query.get("program"))
+        p, _ = await od.program(u["person"], prog)
         foreign = catalog.is_foreign(p)
-        items = [dict(x, allowed=catalog.extract_allowed(x, foreign)) for x in await od.prikazy(u["person"], r.query.get("program"))]
+        items = [dict(x, allowed=catalog.extract_allowed(x, foreign)) for x in await od.prikazy(u["person"], prog)]
         return J({"items": items})
 
     async def orgs(r):
@@ -197,7 +288,7 @@ def make_app(cfg):
 
     async def preview(r):
         u = user(r, ("student",))
-        return J({"html": await od.preview(u, await r.json())})
+        return J({"html": await od.preview(u, scoped(u, await r.json()))})
 
     async def read_form(r):
         """Заказ приходит как multipart: поле json + файлы files (для заявлений)."""
@@ -215,12 +306,12 @@ def make_app(cfg):
 
     async def orders_list(r):
         u = user(r, ("student",))
-        return J({"items": od.list(u["person"], r.query.get("program"))})
+        return J({"items": od.list(u["person"], program_scope(u, r.query.get("program")))})
 
     async def order_create(r):
         u = user(r, ("student",))
         p, files = await read_form(r)
-        return J({"order": await od.create(u, p, files)})
+        return J({"order": await od.create(u, scoped(u, p), files)})
 
     async def order_one(r):
         u = user(r, ("student",))
@@ -228,7 +319,7 @@ def make_app(cfg):
         if r.method == "GET":
             return J({"order": od.get(u, oid)})
         p, files = await read_form(r)
-        return J({"order": await od.update(u, oid, p, files, p.get("keep_files"))})
+        return J({"order": await od.update(u, oid, scoped(u, p), files, p.get("keep_files"))})
 
     async def order_cancel(r):
         u = user(r, ("student",))
@@ -256,17 +347,17 @@ def make_app(cfg):
                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote('Справка.sig')}"})
 
     async def order_file(r):
-        u = user(r)
+        u = user(r, ("student",) if scoped_mode else None)
         path, name = od.file_path(u, int(r.match_info["id"]), r.match_info["f"])
         return web.FileResponse(path, headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(name)}"})
 
     async def notices(r):
         """Уведомления. С ?program= — только по заказам этой программы (и общие, без заказа)."""
-        u = user(r)
-        prog = r.query.get("program")
+        u = user(r, ("student",) if scoped_mode else None)
+        prog = program_scope(u, r.query.get("program"))
         cond, args = "person=?", [u["person"]]
         if prog:
-            cond += " AND (oid IS NULL OR oid IN (SELECT id FROM orders WHERE person=? AND program=?))"
+            cond += (" AND oid IN (SELECT id FROM orders WHERE person=? AND program=?)" if scoped_mode else " AND (oid IS NULL OR oid IN (SELECT id FROM orders WHERE person=? AND program=?))")
             args += [u["person"], prog]
         if r.method == "POST":
             db.x(f"UPDATE notices SET read=1 WHERE {cond}", tuple(args))
@@ -278,6 +369,9 @@ def make_app(cfg):
         user(r, ("staff", "admin"))
         q = r.query
         items = od.staff_list(q.get("status") or None, q.get("svc") or None, (q.get("q") or "").strip() or None)
+        if scoped_mode:
+            fields = ("id", "onec_number", "title", "svc", "status", "status_text", "created", "updated", "sync", "comment")
+            return J({"items": [{k: o.get(k) for k in fields} for o in items]})
         names = {x["person"]: json.loads(x["data"]).get("fio") for x in db.q("SELECT person, data FROM people")}
         for o in items:
             o["fio"] = names.get(o["person"], "")
@@ -401,17 +495,40 @@ def make_app(cfg):
         return J({"ok": True, "onec": onec.configured, "queue": q, "demo": bool(cfg.get("demo"))})
 
     R = app.router
-    R.add_get("/", await_page("index.html"))
-    if not portal_mode:
+    async def staff_gateway_page(r):
+        user(r, ("staff", "admin"))
+        html = (STATIC / "staff.html").read_text(encoding="utf-8").replace("<body>", '<body data-gateway="true">')
+        return web.Response(text=html, content_type="text/html")
+    async def admin_gateway_page(r):
+        user(r, ("admin",))
+        return await staff_gateway_page(r)
+    async def gateway_root(r):
+        u = user(r)
+        if u["role"] == "student":
+            return await await_page("index.html")(r)
+        raise web.HTTPFound("./admin" if u["role"] == "admin" else "./staff")
+    if scoped_mode:
+        R.add_get("/", gateway_root)
+        R.add_get("/staff", staff_gateway_page)
+        R.add_get("/admin", admin_gateway_page)
+    else:
+        R.add_get("/", await_page("staff.html" if staff_only else "index.html"))
+    if not portal_mode and not scoped_mode:
+        async def admin_page(r):
+            user(r, ("admin",))
+            return await await_page("staff.html")(r)
+        R.add_get("/admin", admin_page)
         R.add_get("/staff", await_page("staff.html"))
         R.add_get("/enter", enter)
-    else:
-        R.add_get("/portal-enter", portal_enter)
+    elif portal_mode:
+        if not workspace_mode:
+            R.add_get("/portal-enter", portal_enter)
         R.add_post("/portal-exchange", portal_exchange)
     R.add_get("/health", health)
-    if not portal_mode:
+    if not portal_mode and not scoped_mode:
         R.add_post("/api/login", login)
-    R.add_post("/api/logout", logout)
+    if not scoped_mode:
+        R.add_post("/api/logout", logout)
     R.add_get("/api/me", me)
     R.add_get("/api/prikazy", prikazy)
     R.add_get("/api/orgs", orgs)
@@ -428,7 +545,7 @@ def make_app(cfg):
     R.add_get("/api/orders/{id:\\d+}/files/{f}", order_file)
     R.add_get("/api/notices", notices)
     R.add_post("/api/notices", notices)
-    if not portal_mode:
+    if not portal_mode or workspace_mode:
         R.add_get("/api/staff/orders", staff_orders)
         R.add_get("/api/staff/reviews", staff_reviews)
         R.add_get("/api/staff/settings", staff_settings)
@@ -437,7 +554,8 @@ def make_app(cfg):
         R.add_get("/api/staff/kug", staff_kug)
         R.add_post("/api/staff/kug", staff_kug)
         R.add_get("/api/staff/kug/template", staff_kug_template)
-        R.add_post("/api/staff/demo", staff_demo)
+        if not scoped_mode:
+            R.add_post("/api/staff/demo", staff_demo)
     R.add_static("/static/", STATIC, append_version=True)
 
     async def background(app):
@@ -445,9 +563,10 @@ def make_app(cfg):
             n = 0
             while True:
                 try:
-                    if n % max(1, cfg["auth"]["import_every_min"] * 60 // cfg["onec"]["sync_every_sec"]) == 0:
+                    if not scoped_mode and n % max(1, cfg["auth"]["import_every_min"] * 60 // cfg["onec"]["sync_every_sec"]) == 0:
                         await auth.import_accounts()
-                    await od.sync()
+                    if not staff_only or cfg.get("staff_background_sync", False):
+                        await od.sync()
                 except Exception:  # noqa
                     log.exception("sync")
                 n += 1

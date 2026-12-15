@@ -27,7 +27,7 @@ DEFAULTS = {
     "onec": {
         "transport": "http",          # http | soap — выбор транспорта 1С; НЕ межсервисного HTTP
         "wsdl": "",                  # адрес WSDL внутренней 1С (SOAP)
-        "soap": {"max_concurrent": 5, "operations": {}},  # карта WSDL-методов, без угаданных имён
+        "soap": {"contract": "generic", "max_concurrent": 5, "operations": {}, "type_uids": {}},
         "base_url": "",               # https://1c.example.ru/univer/hs/mfc/  (HTTP-сервис 1С)
         "user": "",                   # служебная учётка для HTTP-сервиса (Basic)
         "password": "",
@@ -81,6 +81,8 @@ ENV_OVERRIDES = {
     "MFC_ONEC_BASE_URL": ("onec", "base_url"),
     "MFC_ONEC_TRANSPORT": ("onec", "transport"),
     "MFC_ONEC_WSDL": ("onec", "wsdl"),
+    "MFC_ONEC_SOAP_CONTRACT": ("onec", "soap", "contract"),
+    "MFC_ONEC_TYPE_UIDS": ("onec", "soap", "type_uids"),
     "MFC_ONEC_LOGIN": ("onec", "user"),
     "MFC_ONEC_TIMEOUT": ("onec", "timeout"),
     "MFC_ONEC_MAX_CONCURRENT": ("onec", "soap", "max_concurrent"),
@@ -100,7 +102,15 @@ def _env_overrides(c):
         node = c
         for k in keys[:-1]:
             node = node[k]
-        node[keys[-1]] = int(value) if keys[-1] in {"port", "timeout", "max_concurrent"} else value
+        field = keys[-1]
+        if field == "type_uids":
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError("MFC_ONEC_TYPE_UIDS должен быть JSON-объектом") from None
+            if not isinstance(value, dict):
+                raise ValueError("MFC_ONEC_TYPE_UIDS должен быть JSON-объектом")
+        node[field] = int(value) if field in {"port", "timeout", "max_concurrent"} else value
 
 
 def load(path=None):

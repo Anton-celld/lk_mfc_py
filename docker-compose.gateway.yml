@@ -1,0 +1,10 @@
+# Подключается после базового Compose и локальных сетевых настроек.
+# Служебный ключ передаётся только внутри сети Docker.
+services:
+  mfc:
+    command: ["python", "gateway_run.py", "--config", "/run/mfc/gateway.json"]
+    environment:
+      SERVICE_TOKEN_SECRET: ${SERVICE_TOKEN_SECRET:?Set SERVICE_TOKEN_SECRET from the platform}
+      MFC_PORTAL_SSO_SECRET: ""
+    volumes:
+      - ${MFC_GATEWAY_CONFIG:?Set MFC_GATEWAY_CONFIG to the protected local config}:/run/mfc/gateway.json:ro

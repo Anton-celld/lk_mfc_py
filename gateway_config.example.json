@@ -1,0 +1,10 @@
+{
+  "gateway": {
+    "target_service": "mfc",
+    "staff_rules": [
+      {"active_role": "aup", "grant": "mfc-staff-access", "role": "staff", "identifier_type": "tabnum"},
+      {"active_role": "service_admin-mfc", "grant": "mfc-staff-admin", "role": "admin", "identifier_type": "tabnum"},
+      {"active_role": "service_admin-mfc", "grant": "mfc-staff-admin", "role": "admin", "identifier_type": null}
+    ]
+  }
+}
