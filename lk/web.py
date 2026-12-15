@@ -507,7 +507,9 @@ def make_app(cfg):
                     return J({"error": "Выбранный вид отсутствует среди доступных в 1С для этой программы."}, 422)
                 mapping[service] = uid
             else:
-                mapping.pop(service, None)
+                # Пустое значение означает автоматический выбор, даже если
+                # в старом .env ещё сохранён MFC_ONEC_TYPE_UIDS.
+                mapping[service] = ""
             db.set_setting("inquiry_type_uids", mapping)
             db.audit(u["person"], u["role"], "inquiry_types", service, _ip(r))
             return J({"ok": True, "mapping": mapping})
