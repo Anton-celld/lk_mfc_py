@@ -153,7 +153,7 @@ function openOrder(id){const o=ORDERS.find(x=>x.id===id);if(!o)return;const p=pr
     const end=isCur&&isFinal(o);
     return `<div class="${h&&!isCur?"t-ok":end?"t-end"+(s==="rej"?" bad":""):isCur?"t-cur":"t-wait"}"><i></i><div><b>${esc(statusLabel(o,s))}</b><span>${h?fmt(h.at):"ожидается"}</span></div></div>`}).join("");
   const kv=[["Программа",esc(`${p.book?"зачётная книжка № "+p.book+", ":""}${p.code||""} ${p.name||""}, ${p.course||""} курс`)]];
-  if(d.org)kv.push([o.svc==="call"?"Работодателю":"Для представления",`${esc(d.org.full)}<br><span class="note">ИНН ${esc(d.org.inn)}</span>`]);
+  if(d.org)kv.push([o.svc==="call"?"Работодателю":"Для представления",`${esc(d.org.full)}<br><span class="note">${esc(orgIds(d.org))}</span>`]);
   else if(d.place)kv.push(["Для представления",esc(d.place)]);
   if(o.svc==="call"&&d.reason)kv.push(["Основание",esc(d.reason)]);
   if(o.svc==="call")kv.push(["Период вызова",`${fmt(d.from)} — ${fmt(d.to)}`]);
@@ -234,10 +234,13 @@ function whoBlock(){const p=prog(),P=ME.person;
     ${p.form?`<dt>Форма обучения</dt><dd>${esc(nomin(p.form))}</dd>`:""}${p.basis?`<dt>Основа обучения</dt><dd>${esc(nomin(p.basis))}</dd>`:""}</dl>
     ${ME.partial?`<span class="note">Часть сведений (институт, форма и основа обучения) 1С пока не передаёт — в документе на их месте будут линии для заполнения.</span>`:""}
     <span class="note">Если здесь ошибка — не отправляйте заявку, напишите или позвоните в Студенческий МФЦ: ${mfcContacts()}</span></div>`}
+function orgIds(o){
+  return ["ИНН "+o.inn,o.kpp&&"КПП "+o.kpp,o.ogrn&&(o.inn.length===12?"ОГРНИП ":"ОГРН ")+o.ogrn].filter(Boolean).join(" · ");
+}
 function orgField(req,label="Для представления (организация)"){const F=formState,o=F.org;
-  return field("org",label,o?`<div class="org-pick"><div><b>${esc(o.full)}</b><span>ИНН ${esc(o.inn)}${o.address?", "+esc(o.address):""}</span></div><button class="btn btn-sm" data-a="orgx">Изменить</button></div>`
-    :`<div class="org"><input id="f_orgq" placeholder="ИНН (10 или 12 цифр) или название" autocomplete="off" inputmode="search"><div class="org-l" id="orgL" hidden></div></div>`,
-    {req,note:o?"Название взято из ЕГРЮЛ — именно так оно будет напечатано в справке":(req?"":"Необязательно: без организации справка выдаётся «по месту требования». ")+"Найдите организацию по ИНН — название подставится из ЕГРЮЛ без ошибок."})}
+  return field("org",label,o?`<div class="org-pick"><div><b>${esc(o.full)}</b><span>${esc(orgIds(o))}${o.address?", "+esc(o.address):""}</span></div><button class="btn btn-sm" data-a="orgx">Изменить</button></div>`
+    :`<div class="org"><input id="f_orgq" maxlength="300" aria-label="Поиск организации" placeholder="Название, ИНН, ИНН/КПП или ОГРН" autocomplete="off" inputmode="search"><div class="org-l" id="orgL" aria-live="polite" hidden></div></div>`,
+    {req,note:o?"Название взято из ЕГРЮЛ — именно так оно будет напечатано в справке":(req?"":"Необязательно: без организации справка выдаётся «по месту требования». ")+"Для филиала укажите ИНН/КПП или название и город. Проверьте адрес перед отправкой."})}
 /* периоды справки-вызова из графика учебного процесса (1С); прошедшие не показываем */
 const callSched=()=>(prog().calls||[]).filter(x=>x.to>=isoD(new Date()));
 const callPeriods=()=>formState&&formState.reason?callSched().filter(x=>x.reason===formState.reason):[];
@@ -302,7 +305,7 @@ function recalc(){const F=formState,c=F&&svcOf(F.svc);if(!c||!c.app)return;
 function check(){const F=formState,c=svcOf(F.svc),E={};
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(F.email))E.email="Укажите почту — на неё придут уведомления о заявке";
   const K=F.svc==="study"?ME.kinds[F.kind]:null;
-  if((K&&K.org==="required"||F.svc==="call")&&!F.org)E.org="Выберите организацию по ИНН";
+  if((K&&K.org==="required"||F.svc==="call")&&!F.org)E.org="Выберите организацию из списка";
   if(F.svc==="call"){if(!F.reason)E.reason="Выберите основание вызова из списка";else if(callPeriods().length){if(!F.call)E.call="Выберите период по графику учебного процесса"}
     else{if(!F.from)E.from="Укажите дату начала";if(!F.to)E.to="Укажите дату окончания";if(F.from&&F.to&&F.to<F.from)E.to="Дата окончания раньше даты начала"}}
   if(["income","income2"].includes(F.svc)){if(!F.from)E.from="Выберите месяц";if(!F.to)E.to="Выберите месяц";if(F.from&&F.to&&F.from>F.to)E.from="Начало периода позже окончания"}
@@ -315,7 +318,7 @@ function check(){const F=formState,c=svcOf(F.svc),E={};
   if(c.app&&F.step===3&&!F.files.length&&!F.keep.length)E.files="Приложите подписанное заявление (PDF)";
   F.errors=E;return !Object.keys(E).length}
 function showErrors(){renderForm();const er=document.querySelector(".f.bad");if(er)er.scrollIntoView({block:"center",behavior:"smooth"})}
-const payload=()=>{const F=formState;return {svc:F.svc,program:prog().id,kind:F.kind,inn:F.org?F.org.inn:"",qty:F.qty,from:F.from,to:F.to,ord:F.ord,call:F.call,reason:F.reason,boss:F.boss,
+const payload=()=>{const F=formState;return {svc:F.svc,program:prog().id,kind:F.kind,inn:F.org?.inn||"",kpp:F.org?.kpp||"",ogrn:F.org?.ogrn||"",qty:F.qty,from:F.from,to:F.to,ord:F.ord,call:F.call,reason:F.reason,boss:F.boss,
   fields:F.fields,email:F.email,phone:F.phone,keep_files:F.keep.map(f=>f.stored)}};
 function showPaper(html,title,confirm){const ecp=formState&&formState.svc==="study";
   openSheet(`<div class="sheet-h"><h2>${esc(title)}</h2><button class="x" data-x aria-label="Закрыть">×</button></div>
@@ -339,7 +342,7 @@ async function submit(){const F=formState;if(F.busy)return;F.busy=true;renderFor
 $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
   const k=e.target.closest("[data-kind]");if(k){readForm();F.kind=k.dataset.kind;F.errors={};renderForm();return}
   const rm=e.target.closest("[data-rm]");if(rm){const id=rm.dataset.rm;if(id[0]==="k")F.keep.splice(+id.slice(1),1);else F.files.splice(+id.slice(1),1);renderForm();return}
-  const pick=e.target.closest("[data-org]");if(pick&&!pick.disabled){readForm();F.org=(F._orgs||[]).find(o=>o.inn===pick.dataset.org);delete F.errors.org;renderForm();return}
+  const pick=e.target.closest("[data-org]");if(pick&&!pick.disabled){readForm();F.org=(F._orgs||[])[Number(pick.dataset.org)];delete F.errors.org;renderForm();return}
   const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;readForm();
   if(a==="back"){formState=null;render();return}
   if(a==="orgx"){F.org=null;renderForm();setTimeout(()=>{const x=$("#f_orgq");if(x)x.focus()},0);return}
@@ -353,7 +356,7 @@ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
 
 function innOk(s){if(!/^(\d{10}|\d{12})$/.test(s))return false;const d=s.split("").map(Number),c=w=>w.reduce((a,x,i)=>a+x*d[i],0)%11%10;
   return s.length===10?c([2,4,10,3,5,9,4,6,8])===d[9]:c([7,2,4,10,3,5,9,4,6,8])===d[10]&&c([3,7,2,4,10,3,5,9,4,6,8])===d[11]}
-let orgT;
+let orgT, orgSeq=0;
 $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
   if(e.target.id==="f_qty"&&+e.target.value>ME.limit){e.target.value=ME.limit;toast(`Не больше ${ME.limit} экземпляров в одной заявке`)}
   if(F.step===1&&svcOf(F.svc).app&&e.target.id&&e.target.id.startsWith("f_")){readForm()}
@@ -361,16 +364,53 @@ $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
   if(e.target.id==="f_reason"&&F.svc==="call"){readForm();F.call="";delete F.errors.reason;delete F.errors.call;renderForm();return}
   if(e.target.id==="f_qty"){const n=Number(e.target.value),er=e.target.value===""?"":qtyErr(n),box=e.target.closest(".f");
     box.classList.toggle("bad",!!er);let s=box.querySelector(".err");if(er){if(!s){s=document.createElement("span");s.className="err";box.appendChild(s)}s.textContent=er}else if(s)s.remove();return}
-  if(e.target.id!=="f_orgq")return;const v=e.target.value.trim(),L=$("#orgL"),digits=/^\d+$/.test(v);
-  const msg=(t,cls="note")=>{L.innerHTML=`<div style="padding:9px 12px" class="${cls}">${t}</div>`;L.hidden=false};
-  clearTimeout(orgT);if(v.length<2){L.hidden=true;return}
-  if(digits&&(v.length===10||v.length===12)&&!innOk(v)){msg("В ИНН ошибка: не сходится контрольная цифра. Проверьте ИНН — его можно узнать в организации или на её сайте.","err");return}
-  if(digits&&v.length>12){msg("ИНН — это 10 цифр у организации или 12 цифр у ИП.","err");return}
-  orgT=setTimeout(async()=>{let R=[];try{R=(await api("api/orgs?q="+encodeURIComponent(v))).items}catch(x){msg(esc(x.message),"err");return}
-    if(!formState||!$("#orgL"))return;F._orgs=R;const dead=o=>["LIQUIDATED","LIQUIDATING","BANKRUPT"].includes(o.status);
-    L.innerHTML=R.length?R.map(o=>`<button type="button" data-org="${esc(o.inn)}"${dead(o)?" disabled":""}><b>${esc(o.name)}</b><span>ИНН ${esc(o.inn)}${o.address?", "+esc(o.address):""}</span>${dead(o)?`<span class="err">Организация ликвидирована по данным ЕГРЮЛ — выбрать нельзя</span>`:""}</button>`).join("")
-      :`<div style="padding:9px 12px" class="note">${digits&&v.length>=10?"Организация с таким ИНН не найдена в ЕГРЮЛ. Проверьте цифры.":"Ничего не найдено. Попробуйте поиск по ИНН — так надёжнее."}${ME.demo?"<br>Демо-справочник: введите «7700» или «демо».":""}</div>`;
-    L.hidden=false},250)});
+  if(e.target.id!=="f_orgq")return;
+  const v=e.target.value.trim(), L=$("#orgL"), seq=++orgSeq;
+  const current=()=>seq===orgSeq && formState===F && L.isConnected;
+  const msg=(t,cls="note")=>{
+    L.innerHTML=`<div style="padding:9px 12px" class="${cls}">${esc(t)}</div>`;
+    L.hidden=false;
+  };
+  clearTimeout(orgT);
+  F._orgs=[];
+  L.hidden=true;
+  if(v.length<2)return;
+  if(!ME.demo && /^\d+$/.test(v)){
+    if(![10,12,13,15].includes(v.length)){
+      msg("Введите ИНН (10 или 12 цифр), ОГРН (13) или ОГРНИП (15).");
+      return;
+    }
+    if(v.length<=12 && !innOk(v)){
+      msg("Проверьте контрольную цифру ИНН или продолжите ввод ОГРН.","err");
+      return;
+    }
+  }
+  if(/^\d+\s*\//.test(v) && !/^\d{10}\s*\/\s*\d{4}[A-Za-z0-9]{2}\d{3}$/.test(v)){
+    msg("Укажите 10 цифр ИНН и 9 знаков КПП через /.");
+    return;
+  }
+  orgT=setTimeout(async()=>{
+    if(!current())return;
+    msg("Ищем организацию…");
+    try{
+      const {items}=await api("api/orgs?q="+encodeURIComponent(v));
+      if(!current())return;
+      F._orgs=items;
+      if(!items.length){
+        msg("Совпадений нет. Проверьте реквизиты или попробуйте название и город.");
+        return;
+      }
+      L.innerHTML=items.map((o,i)=>{
+        const type=o.branch_type==="BRANCH"?"Филиал":o.branch_type==="MAIN" && o.kpp?"Головная организация":"";
+        const detail=[type,orgIds(o),o.address,o.status==="REORGANIZING"?"Идёт реорганизация":""].filter(Boolean).join(" · ");
+        return `<button type="button" data-org="${i}"${o.blocked?" disabled":""}><b>${esc(o.name||o.full)}</b><span>${esc(detail)}</span>${o.blocked?`<span class="err">${esc(o.blocked)}</span>`:""}</button>`;
+      }).join("");
+      L.hidden=false;
+    }catch(x){
+      if(current())msg(x.status?x.message:"Ошибка связи. Повторите поиск.","err");
+    }
+  },400);
+});
 $("#vNew").addEventListener("change",e=>{const F0=formState;if(F0&&F0.step===1&&svcOf(F0.svc).app&&e.target.tagName==="SELECT"){readForm();
     const fl=(ME.forms[svcOf(F0.svc).t]||{}).fields||[],k=e.target.id.slice(2),me=fl.find(f=>f.k===k);
     if(me&&(me.other||fl.some(f=>f.dep===k||f.course===k||f.nmin&&f.nmin.by===k||f.show&&f.show.by===k))){let ch=k;fl.forEach(f=>{if(f.dep===ch||f.course===k){if(!srcOpts(f,F0.fields).includes(F0.fields[f.k]))F0.fields[f.k]="";if(f.dep===ch)ch=f.k}});

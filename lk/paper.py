@@ -178,7 +178,7 @@ def call(person, prog, data, signer, number, date):
         '<h4>СПРАВКА-ВЫЗОВ</h4>'
         f'<div class="call-c">От "<u>&nbsp;{d.day:02d}&nbsp;</u>" <u>&nbsp;&nbsp;{d.month:02d}&nbsp;&nbsp;</u> 20<u>{d.strftime("%y")}</u> г. № <u>&nbsp;{e(str(number))}&nbsp;</u></div>'
         '<div class="call-c">дающая право на предоставление гарантий и компенсаций<br>работникам, совмещающим работу с получением образования</div>'
-        f'<div class="call-r"><span>Работодателю</span>{u(e(org.get("name") or org.get("full") or ""), "(полное наименование организации-работодателя/фамилия, имя, отчество работодателя – физического лица)")}</div>'
+        f'<div class="call-r"><span>Работодателю</span>{u(e(org.get("full") or org.get("name") or ""), "(полное наименование организации-работодателя/фамилия, имя, отчество работодателя – физического лица)")}</div>'
         f'<div class="call-r"><span>В соответствии со статьей</span>{u(CALL_ARTICLE.get(lvl, "173"), "173/173.1/174/176 (указать нужное)", "short")}<span>Трудового кодекса Российской Федерации</span></div>'
         f'<div class="call-r">{u(e(person.get("fio_dat") or person["fio"]) + ",", "фамилия, имя, отчество (в дательном падеже)")}</div>'
         '<p class="call-p">допущенному к вступительным испытаниям/слушателю подготовительного отделения, образовательной организации '

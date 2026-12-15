@@ -1,0 +1,1113 @@
+Subject: [PATCH] Выбор организации для справок и управление DaData через кабинет администратора МФЦ
+
+База — feat/pochasovka-mfc-ticket, cb3ff4f7143c6f54ffbb617ed68504107d090b51.
+Это полная замена предыдущего патча для main. Используйте чистую тестовую
+копию указанной версии с изменениями разработчика. Патчи не складываются.
+
+Проверка из корня проекта с файлом patches/mfc-dadata-egrul.patch
+  git apply --check patches/mfc-dadata-egrul.patch
+  git apply patches/mfc-dadata-egrul.patch
+  python -m pytest -q tests/test_dadata_party.py tests/test_dadata_settings.py tests/test_workspace_sso.py tests/test_portal_sso.py tests/test_gateway_auth.py tests/test_staff_pages.py tests/test_portalmfc.py tests/test_onec_soap.py
+  node --check static/lk.js
+  node --check static/staff.js
+
+Откат незакоммиченных изменений из той же версии файла
+  git apply -R --check patches/mfc-dadata-egrul.patch
+  git apply -R patches/mfc-dadata-egrul.patch
+
+Подключение
+1. Сохраните действующий режим входа. Для общей плитки МФЦ см. docs/WORKSPACE_SSO.md.
+   В режиме MFC_WORKSPACE_SSO=true выберите в ЛК роль service_admin-mfc.
+   В обычном режиме портала только для студентов маршруты управления закрыты.
+   Список MFC_DADATA_ADMIN_IDS не используется. Доступ разрешает серверная роль admin.
+2. На тестовой сборке через HTTPS откройте «Настройки» или «Администрирование».
+   В блоке DaData введите API-ключ без префикса Token, нажмите
+   «Проверить подключение», затем «Сохранить ключ» и подтвердите действие.
+   Пустое поле при проверке означает действующий ключ. Проверка и сохранение
+   отдельно вызывают findById/party и suggest/party по контрольному ИНН.
+   Для автономных тестов ключ не нужен.
+3. Новый ключ действует сразу в одном экземпляре МФЦ. Он сохраняется в файле
+   /data/secrets/dadata.token (0600, без шифрования, в постоянном томе mfc_data).
+   Ограничьте доступ к тому и резервным копиям. Отключите журналирование тел
+   запросов к настройкам на шлюзе. Сохранённый ключ имеет приоритет над
+   MFC_EGRUL_PROVIDER=dadata и MFC_DADATA_TOKEN. Для возврата к серверной
+   конфигурации переместите файл в закрытое хранилище и перезапустите сервис.
+   Откат исходников файл не удаляет.
+4. Проверьте в тестовой 1С справку-вызов и гербовую справку. Сопоставьте
+   Org.Inn, Org.Kpp, Org.Ogrn, Org.Full с выбранным подразделением. Для
+   PortalMfc должны быть настроены TypeUID для call и study:gerb. Схема БД,
+   транспорт 1С и авторизация не меняются. При неоднозначном выборе или
+   отсутствии КПП у филиала автоподстановка заблокирована.
+
+diff --git a/lk/dadata_party.py b/lk/dadata_party.py
+new file mode 100644
+index 0000000..9641cb0
+--- /dev/null
++++ b/lk/dadata_party.py
+@@ -0,0 +1,187 @@
++"""Асинхронный поиск работодателя. Данные заявлений в DaData не передаются."""
++import asyncio
++import re
++from collections import OrderedDict
++from time import monotonic
++
++import aiohttp
++
++
++BASE = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/"
++FIND = "findById/party"
++SUGGEST = "suggest/party"
++PAIR = re.compile(r"([0-9]{10})\s*[/ ]\s*([0-9]{4}[A-Z0-9]{2}[0-9]{3})")
++KPP = re.compile(r"[0-9]{4}[A-Z0-9]{2}[0-9]{3}")
++REJECT = {
++    "LIQUIDATED": "Деятельность прекращена",
++    "LIQUIDATING": "Идёт ликвидация",
++    "BANKRUPT": "Банкротство",
++}
++
++
++class Unavailable(Exception):
++    """Отказ сервиса, пропущенная настройка или некорректный ответ."""
++
++
++class InvalidChoice(Exception):
++    """Выбранная строка не подтверждается в справочнике."""
++
++
++def parse_query(text):
++    q = " ".join(text.split())
++    if not 2 <= len(q) <= 300:
++        return None
++    pair = PAIR.fullmatch(q.upper())
++    if pair:
++        return FIND, {"query": pair[1], "kpp": pair[2]}
++    if re.fullmatch(r"[0-9]+", q):
++        if len(q) not in (10, 12, 13, 15):
++            return None
++        return FIND, {"query": q}
++    if re.match(r"^[0-9]+\s*/", q):
++        return None
++    return SUGGEST, {"query": q}
++
++
++def _text(value):
++    return value.strip() if isinstance(value, str) else ""
++
++
++def _normalize(item):
++    d = item["data"]
++    name = d.get("name") or {}
++    inn, kpp, ogrn = (_text(d.get(k)) for k in ("inn", "kpp", "ogrn"))
++    status = _text((d.get("state") or {}).get("status"))
++    branch = _text(d.get("branch_type"))
++    full = _text(name.get("full_with_opf"))
++    short = _text(name.get("short_with_opf")) or _text(item.get("value")) or full
++    blocked = REJECT.get(status)
++    if status not in {"ACTIVE", "REORGANIZING"} and not blocked:
++        blocked = "Не удалось подтвердить статус"
++    if not full or not re.fullmatch(r"[0-9]{10}|[0-9]{12}", inn):
++        blocked = "Неполные реквизиты"
++    elif len(inn) == 10:
++        if not KPP.fullmatch(kpp) or not re.fullmatch(r"[0-9]{13}", ogrn):
++            blocked = "Не удалось подтвердить КПП или ОГРН"
++    elif kpp or not re.fullmatch(r"[0-9]{15}", ogrn):
++        blocked = "Не удалось подтвердить реквизиты ИП"
++    return dict(inn=inn, kpp=kpp, ogrn=ogrn, name=short, full=full,
++                address=_text((d.get("address") or {}).get("value")),
++                status=status, branch_type=branch, blocked=blocked)
++
++
++class Directory:
++    """Один экземпляр на приложение. В кэше хранятся только поля для формы."""
++
++    def __init__(self, token, *, ttl=300, capacity=256):
++        self._token = _text(token)
++        self._ttl = ttl
++        self._capacity = capacity
++        self._cache = OrderedDict()
++        self._session = None
++        self._revision = 0
++        self._locks = [asyncio.Lock() for _ in range(32)]
++        self._retry_after = 0
++
++    @property
++    def configured(self):
++        return bool(self._token)
++
++    def set_token(self, token):
++        self._revision += 1
++        self._cache.clear()
++        self._retry_after = 0
++        self._token = token
++
++    async def probe(self, candidate=""):
++        probe = Directory(candidate or self._token)
++        try:
++            for method in (FIND, SUGGEST):
++                rows = await probe._request(method, {"query": "7707083893", "count": 5})
++                if not any(row["inn"] == "7707083893" and not row["blocked"] for row in rows):
++                    raise Unavailable()
++        finally:
++            await probe.close()
++
++    async def close(self):
++        if self._session:
++            await self._session.close()
++        self._cache.clear()
++
++    async def _request(self, method, params):
++        if not self._token or monotonic() < self._retry_after:
++            raise Unavailable()
++        if self._session is None:
++            self._session = aiohttp.ClientSession(
++                timeout=aiohttp.ClientTimeout(total=6, connect=3),
++                connector=aiohttp.TCPConnector(limit=8),
++                headers={"Accept": "application/json"},
++            )
++        revision = self._revision
++        headers = {"Authorization": "Token " + self._token}
++        try:
++            async with self._session.post(BASE + method, json=params, headers=headers, allow_redirects=False) as resp:
++                if revision == self._revision and resp.status in (401, 403, 429):
++                    self._retry_after = monotonic() + 60
++                if resp.status != 200:
++                    raise Unavailable(resp.status)
++                items = (await resp.json())["suggestions"]
++                if not isinstance(items, list):
++                    raise Unavailable()
++                return [_normalize(row) for row in items]
++        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError,
++                KeyError, AttributeError) as exc:
++            raise Unavailable() from exc
++
++    async def _lookup(self, method, params):
++        key = (method, tuple(sorted(params.items())))
++        async with self._locks[hash(key) % len(self._locks)]:
++            expiry, rows = self._cache.get(key, (0, ()))
++            if monotonic() < expiry:
++                self._cache.move_to_end(key)
++            else:
++                revision = self._revision
++                rows = await self._request(method, dict(params, count=20 if method == FIND else 8))
++                if revision != self._revision:
++                    raise Unavailable()
++                ttl = self._ttl if rows else min(self._ttl, 30)
++                self._cache[key] = monotonic() + ttl, rows
++                self._cache.move_to_end(key)
++                if len(self._cache) > self._capacity:
++                    self._cache.popitem(last=False)
++            return [row.copy() for row in rows]
++
++    async def search(self, text):
++        parsed = parse_query(text)
++        if not parsed:
++            return []
++        method, params = parsed
++        rows = await self._lookup(method, params)
++        if method == FIND:
++            key = "ogrn" if len(params["query"]) > 12 else "inn"
++            rows = [r for r in rows if r[key] == params["query"]
++                    and ("kpp" not in params or r["kpp"] == params["kpp"])]
++        return rows
++
++    async def resolve(self, inn, kpp="", ogrn=""):
++        """Повторно сверяем выбор. В 1С сохраняем исходный набор полей ЛК."""
++        if not all(isinstance(s, str) for s in (inn, kpp, ogrn)):
++            raise InvalidChoice()
++        if not re.fullmatch(r"[0-9]{10}|[0-9]{12}", inn):
++            raise InvalidChoice()
++        if kpp and (len(inn) != 10 or not KPP.fullmatch(kpp)):
++            raise InvalidChoice()
++        if ogrn and not re.fullmatch(r"[0-9]{13}" if len(inn) == 10 else r"[0-9]{15}", ogrn):
++            raise InvalidChoice()
++        params = {"query": inn if kpp else (ogrn or inn)}
++        if kpp:
++            params["kpp"] = kpp
++        rows = await self._lookup(FIND, params)
++        matches = [r for r in rows if r["inn"] == inn and (not kpp or kpp == r["kpp"])
++                   and (not ogrn or ogrn == r["ogrn"])]
++        if len(matches) != 1 or matches[0]["blocked"]:
++            raise InvalidChoice()
++        selected = matches[0]
++        if len(inn) == 10 and not kpp and selected["branch_type"] != "MAIN":
++            raise InvalidChoice()
++        return {k: selected[k] for k in ("inn", "kpp", "ogrn", "name", "full", "address", "status")}
+diff --git a/lk/dadata_settings.py b/lk/dadata_settings.py
+new file mode 100644
+index 0000000..9129fac
+--- /dev/null
++++ b/lk/dadata_settings.py
+@@ -0,0 +1,82 @@
++"""Локальная настройка DaData для одного экземпляра сервиса МФЦ."""
++import asyncio
++import os
++from pathlib import Path
++import re
++import tempfile
++
++from .dadata_party import Directory, Unavailable
++
++
++class SettingsError(Exception):
++    """Сообщение без содержимого запроса, пригодное для показа администратору."""
++
++
++class DaDataSettings:
++    def __init__(self, cfg, egrul):
++        self.eg = egrul
++        self.path = Path(cfg["data_dir"]) / "secrets" / "dadata.token"
++        self.lock = asyncio.Lock()
++        self.source = "server" if self.eg.directory.configured else "none"
++        try:
++            token = self.path.read_text(encoding="ascii").strip()
++        except FileNotFoundError:
++            return
++        except (OSError, UnicodeError):
++            self.source = "error"
++            return
++        if self.valid(token):
++            self.activate(token)
++        else:
++            self.source = "error"
++
++    @staticmethod
++    def valid(token):
++        return isinstance(token, str) and bool(re.fullmatch(r"[A-Za-z0-9._~-]{16,256}", token))
++
++    def status(self):
++        return {"configured": self.eg.directory.configured, "source": self.source}
++
++    def activate(self, token):
++        self.eg.directory.set_token(token)
++        self.eg.demo = False
++        self.source = "cabinet"
++
++    def persist(self, token):
++        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
++            tmp = Path(f.name)
++            try:
++                f.write(token.encode("ascii"))
++                f.flush()
++                os.fsync(f.fileno())
++                f.close()
++                os.replace(tmp, self.path)
++            finally:
++                tmp.unlink(missing_ok=True)
++
++    async def verify(self, candidate, save):
++        if not isinstance(candidate, str):
++            raise SettingsError("Проверьте формат API-ключа.")
++        token = candidate.strip()
++        if not token and (save or not self.eg.directory.configured):
++            raise SettingsError("Введите API-ключ DaData.")
++        if token and not self.valid(token):
++            raise SettingsError("Вставьте API-ключ без префикса Token и пробелов.")
++        async with self.lock:
++            try:
++                # Обе операции обходят кэш и не используют сведения о студентах.
++                await self.eg.directory.probe(token)
++            except Unavailable as exc:
++                if exc.args and exc.args[0] in (401, 403):
++                    raise SettingsError("DaData отказала в доступе. Проверьте ключ и суточный лимит.") from None
++                if exc.args and exc.args[0] == 429:
++                    raise SettingsError("Слишком много запросов. Повторите проверку позже.") from None
++                raise SettingsError("Нет ответа от DaData или не найдена контрольная организация.") from None
++            if save:
++                try:
++                    self.persist(token)
++                except OSError:
++                    raise SettingsError("Проверка пройдена, но записать ключ на сервер не удалось.") from None
++                self.activate(token)
++        return self.status()
+diff --git a/lk/egrul.py b/lk/egrul.py
+index ac43fd1..865a9c7 100644
+--- a/lk/egrul.py
++++ b/lk/egrul.py
+@@ -1,16 +1,7 @@
+-"""Организация по ИНН (ЕГРЮЛ/ЕГРИП). Рабочий вариант — DaData («Организация по ИНН»), в демо — тестовый справочник.
+-Название, которое попадёт в справку, берётся только отсюда — студент его не вводит руками."""
+-import datetime as dt
+-import json
+-import logging
+-
+-import aiohttp
+-
++"""Справочник работодателей для студенческого ЛК."""
++from .dadata_party import Directory, InvalidChoice, Unavailable
+ from .rules import inn_ok
+ 
+-log = logging.getLogger("lk.egrul")
+-DADATA = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/"
+-
+ DEMO = [
+     {"inn": "7700000016", "name": "ООО «Агрохолдинг Пример»", "full": "Общество с ограниченной ответственностью «Агрохолдинг Пример»",
+      "address": "г. Москва, ул. Тестовая, д. 1", "status": "ACTIVE"},
+@@ -25,54 +16,27 @@ DEMO = [
+ ]
+ 
+ 
+-def _from_dadata(s):
+-    d = s.get("data") or {}
+-    name = d.get("name") or {}
+-    return {"inn": d.get("inn"), "kpp": d.get("kpp"), "ogrn": d.get("ogrn"),
+-            "name": name.get("short_with_opf") or s.get("value"), "full": name.get("full_with_opf") or s.get("value"),
+-            "address": (d.get("address") or {}).get("value", ""), "status": (d.get("state") or {}).get("status", "ACTIVE")}
+-
+-
+ class Egrul:
+     def __init__(self, cfg, db):
+-        self.c, self.db = cfg["egrul"], db
++        c = cfg["egrul"]
++        self.demo = cfg.get("demo") and c["provider"] == "demo"
++        self.directory = Directory(c.get("dadata_token") if c["provider"] == "dadata" else "")
+ 
+-    async def _dadata(self, method, query):
+-        if not self.c.get("dadata_token"):
+-            raise RuntimeError("не указан ключ DaData (config.json → egrul.dadata_token)")
+-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+-            async with s.post(DADATA + method, json={"query": query, "count": 6},
+-                              headers={"Authorization": "Token " + self.c["dadata_token"], "Accept": "application/json"}) as r:
+-                r.raise_for_status()
+-                return [_from_dadata(x) for x in (await r.json()).get("suggestions", [])]
++    async def close(self):
++        await self.directory.close()
+ 
+     async def search(self, q):
+-        """Подсказки по ИНН или названию (для поля поиска)."""
+-        q = (q or "").strip()
++        if not self.demo:
++            return await self.directory.search(q)
++        q = q.strip().casefold()
+         if len(q) < 2:
+             return []
+-        if self.c["provider"] == "dadata":
+-            try:
+-                return await self._dadata("findById/party" if q.isdigit() and len(q) in (10, 12) else "suggest/party", q)
+-            except Exception as e:  # noqa
+-                log.warning("dadata: %s", e)
+-                return []
+-        ql = q.lower()
+-        return [o for o in DEMO if (o["inn"].startswith(q) if q.isdigit() else ql in (o["name"] + " " + o["full"]).lower())][:6]
+-
+-    async def by_inn(self, inn):
+-        """Организация по ИНН — для сохранения в заказ. None, если ИНН неверный, не найден или организация ликвидирована."""
+-        inn = str(inn or "").strip()
+-        if not inn_ok(inn):
+-            return None
+-        r = self.db.q("SELECT data, at FROM orgs WHERE inn=?", (inn,), one=True)
+-        if r and dt.datetime.fromisoformat(r["at"]) > dt.datetime.now() - dt.timedelta(days=self.c["cache_days"]):
+-            o = json.loads(r["data"])
+-        else:
+-            found = [x for x in await self.search(inn) if x.get("inn") == inn]
+-            if not found:
+-                return None
+-            o = found[0]
+-            self.db.x("INSERT OR REPLACE INTO orgs(inn, data, at) VALUES(?,?,?)",
+-                      (inn, json.dumps(o, ensure_ascii=False), dt.datetime.now().isoformat(timespec="seconds")))
+-        return None if o.get("status") in ("LIQUIDATED", "LIQUIDATING", "BANKRUPT") else o
++        return [dict(o, blocked=None if o["status"] == "ACTIVE" else "Деятельность прекращена")
++                for o in DEMO if o["inn"].startswith(q) or q in (o["name"] + " " + o["full"]).casefold()]
++
++    async def by_inn(self, inn, kpp="", ogrn=""):
++        if not isinstance(inn, str) or not inn_ok(inn):
++            raise InvalidChoice()
++        if self.demo:
++            return next((o.copy() for o in DEMO if o["inn"] == inn and o["status"] == "ACTIVE"), None)
++        return await self.directory.resolve(inn, kpp, ogrn)
+diff --git a/lk/orders.py b/lk/orders.py
+index 7544fd3..54019c0 100644
+--- a/lk/orders.py
++++ b/lk/orders.py
+@@ -175,7 +175,10 @@ class Orders:
+         foreign = catalog.is_foreign(person)
+         prikazy = await self.prikazy(user["person"], prog["id"]) if svc["id"] == "extract" else ()
+         tpl = self.st.tpl(svc["t"], s) if svc.get("app") else None
+-        org = await self.egrul.by_inn(p.get("inn")) if p.get("inn") else None
++        org = None
++        if svc["id"] == "call" or (svc["id"] == "study" and p.get("kind") == "gerb"):
++            if p.get("inn"):
++                org = await self.egrul.by_inn(p["inn"], p.get("kpp", ""), p.get("ogrn", ""))
+         data, title, err = rules.validate(svc, p, settings=s, tpl=tpl, prikazy=prikazy, org=org, prog=prog, foreign=foreign)
+         # справку-вызов по одному и тому же основанию можно заказывать несколько раз (решение МФЦ, 28.10.2026)
+         doc = "call" if svc["id"] == "call" else data.get("kind") if svc["id"] == "study" else None
+diff --git a/lk/paper.py b/lk/paper.py
+index e0e82b7..9407a55 100644
+--- a/lk/paper.py
++++ b/lk/paper.py
+@@ -178,7 +178,7 @@ def call(person, prog, data, signer, number, date):
+         '<h4>СПРАВКА-ВЫЗОВ</h4>'
+         f'<div class="call-c">От "<u>&nbsp;{d.day:02d}&nbsp;</u>" <u>&nbsp;&nbsp;{d.month:02d}&nbsp;&nbsp;</u> 20<u>{d.strftime("%y")}</u> г. № <u>&nbsp;{e(str(number))}&nbsp;</u></div>'
+         '<div class="call-c">дающая право на предоставление гарантий и компенсаций<br>работникам, совмещающим работу с получением образования</div>'
+-        f'<div class="call-r"><span>Работодателю</span>{u(e(org.get("name") or org.get("full") or ""), "(полное наименование организации-работодателя/фамилия, имя, отчество работодателя – физического лица)")}</div>'
++        f'<div class="call-r"><span>Работодателю</span>{u(e(org.get("full") or org.get("name") or ""), "(полное наименование организации-работодателя/фамилия, имя, отчество работодателя – физического лица)")}</div>'
+         f'<div class="call-r"><span>В соответствии со статьей</span>{u(CALL_ARTICLE.get(lvl, "173"), "173/173.1/174/176 (указать нужное)", "short")}<span>Трудового кодекса Российской Федерации</span></div>'
+         f'<div class="call-r">{u(e(person.get("fio_dat") or person["fio"]) + ",", "фамилия, имя, отчество (в дательном падеже)")}</div>'
+         '<p class="call-p">допущенному к вступительным испытаниям/слушателю подготовительного отделения, образовательной организации '
+diff --git a/lk/web.py b/lk/web.py
+index d553dcc..9b11a20 100644
+--- a/lk/web.py
++++ b/lk/web.py
+@@ -14,6 +14,8 @@ from .gateway_auth import GatewayAuth, GatewayError, program_for_book, recordboo
+ from .catalog import LEVELS, STUDY_KINDS, Settings, clean_tpl
+ from .db import DB, now
+ from .egrul import Egrul
++from .dadata_party import InvalidChoice, Unavailable
++from .dadata_settings import DaDataSettings, SettingsError
+ from .onec import make_onec, OneCError, OneCUnavailable
+ from .orders import Denied, Invalid, Orders
+ from .workspace_auth import BINDING_COOKIE, COOKIE as WORKSPACE_COOKIE, WorkspaceAuth, workspace_http
+@@ -38,6 +40,11 @@ async def mw(request, handler):
+         return J({"error": "Запрос отклонён"}, 403)
+     try:
+         resp = await handler(request)
++    except Unavailable:
++        resp = J({"error": "Справочник организаций временно недоступен. Повторите поиск позже."}, 503)
++    except InvalidChoice:
++        msg = "Не удалось подтвердить реквизиты. Выберите организацию или филиал заново."
++        resp = J({"error": msg, "errors": {"org": msg}}, 422)
+     except Invalid as e:
+         resp = J({"error": "Проверьте поля формы", "errors": e.errors}, 422)
+     except Denied as e:
+@@ -78,6 +85,7 @@ def make_app(cfg):
+     onec = make_onec(cfg)
+     st = Settings(db)
+     eg = Egrul(cfg, db)
++    dadata = DaDataSettings(cfg, eg)
+     auth = Auth(cfg, db, onec)
+     od = Orders(cfg, db, st, onec, eg)
+     @web.middleware
+@@ -381,6 +389,31 @@ def make_app(cfg):
+         user(r, ("staff", "admin"))
+         return J(od.reviews())
+ 
++    async def dadata_api(r):
++        u = user(r, ("admin",))
++        if r.method in ("GET", "HEAD"):
++            return J(dadata.status())
++        if not (r.secure or str(cfg.get("public_url", "")).startswith("https://")):
++            return J({"error": "Для передачи ключа требуется HTTPS."}, 403)
++        if r.content_type != "application/json":
++            return J({"error": "Ожидается JSON."}, 415)
++        if r.content_length is None or r.content_length > 2048:
++            return J({"error": "Проверьте размер запроса."}, 400)
++        try:
++            body = json.loads(await r.read())
++        except (ValueError, UnicodeError):
++            body = None
++        if not isinstance(body, dict) or set(body) - {"token"}:
++            return J({"error": "Проверьте формат запроса."}, 400)
++        action = r.match_info["action"]
++        try:
++            result = await dadata.verify(body.get("token", ""), action == "save")
++        except SettingsError as exc:
++            db.audit(u["person"], u["role"], "dadata_" + action, "error", _ip(r))
++            return J({"error": str(exc)}, 422)
++        db.audit(u["person"], u["role"], "dadata_" + action, "ok", _ip(r))
++        return J(result)
++
+     async def staff_settings(r):
+         u = user(r, ("staff", "admin"))
+         if r.method == "GET":
+@@ -548,6 +581,8 @@ def make_app(cfg):
+     if not portal_mode or workspace_mode:
+         R.add_get("/api/staff/orders", staff_orders)
+         R.add_get("/api/staff/reviews", staff_reviews)
++        R.add_get("/api/staff/dadata", dadata_api)
++        R.add_post("/api/staff/dadata/{action:check|save}", dadata_api)
+         R.add_get("/api/staff/settings", staff_settings)
+         R.add_post("/api/staff/settings", staff_settings)
+         R.add_post("/api/staff/sync", staff_sync)
+@@ -574,6 +609,7 @@ def make_app(cfg):
+         t = asyncio.create_task(loop())
+         yield
+         t.cancel()
++        await eg.close()
+         await onec.close()
+     app.cleanup_ctx.append(background)
+     return app
+diff --git a/static/index.html b/static/index.html
+index 6522368..dbf87e6 100644
+--- a/static/index.html
++++ b/static/index.html
+@@ -38,6 +38,6 @@
+ </div>
+ <div class="sheet-bg" id="sheet" hidden><div class="sheet" id="sheetBody" role="dialog" aria-modal="true"></div></div>
+ <div class="toast" id="toast" role="status" hidden></div>
+-<script src="static/lk.js?v=20261029h"></script>
++<script src="static/lk.js?v=20261215-org2"></script>
+ </body>
+ </html>
+diff --git a/static/lk.js b/static/lk.js
+index 281063f..53aadc9 100644
+--- a/static/lk.js
++++ b/static/lk.js
+@@ -153,7 +153,7 @@ function openOrder(id){const o=ORDERS.find(x=>x.id===id);if(!o)return;const p=pr
+     const end=isCur&&isFinal(o);
+     return `<div class="${h&&!isCur?"t-ok":end?"t-end"+(s==="rej"?" bad":""):isCur?"t-cur":"t-wait"}"><i></i><div><b>${esc(statusLabel(o,s))}</b><span>${h?fmt(h.at):"ожидается"}</span></div></div>`}).join("");
+   const kv=[["Программа",esc(`${p.book?"зачётная книжка № "+p.book+", ":""}${p.code||""} ${p.name||""}, ${p.course||""} курс`)]];
+-  if(d.org)kv.push([o.svc==="call"?"Работодателю":"Для представления",`${esc(d.org.full)}<br><span class="note">ИНН ${esc(d.org.inn)}</span>`]);
++  if(d.org)kv.push([o.svc==="call"?"Работодателю":"Для представления",`${esc(d.org.full)}<br><span class="note">${esc(orgIds(d.org))}</span>`]);
+   else if(d.place)kv.push(["Для представления",esc(d.place)]);
+   if(o.svc==="call"&&d.reason)kv.push(["Основание",esc(d.reason)]);
+   if(o.svc==="call")kv.push(["Период вызова",`${fmt(d.from)} — ${fmt(d.to)}`]);
+@@ -234,10 +234,13 @@ function whoBlock(){const p=prog(),P=ME.person;
+     ${p.form?`<dt>Форма обучения</dt><dd>${esc(nomin(p.form))}</dd>`:""}${p.basis?`<dt>Основа обучения</dt><dd>${esc(nomin(p.basis))}</dd>`:""}</dl>
+     ${ME.partial?`<span class="note">Часть сведений (институт, форма и основа обучения) 1С пока не передаёт — в документе на их месте будут линии для заполнения.</span>`:""}
+     <span class="note">Если здесь ошибка — не отправляйте заявку, напишите или позвоните в Студенческий МФЦ: ${mfcContacts()}</span></div>`}
++function orgIds(o){
++  return ["ИНН "+o.inn,o.kpp&&"КПП "+o.kpp,o.ogrn&&(o.inn.length===12?"ОГРНИП ":"ОГРН ")+o.ogrn].filter(Boolean).join(" · ");
++}
+ function orgField(req,label="Для представления (организация)"){const F=formState,o=F.org;
+-  return field("org",label,o?`<div class="org-pick"><div><b>${esc(o.full)}</b><span>ИНН ${esc(o.inn)}${o.address?", "+esc(o.address):""}</span></div><button class="btn btn-sm" data-a="orgx">Изменить</button></div>`
+-    :`<div class="org"><input id="f_orgq" placeholder="ИНН (10 или 12 цифр) или название" autocomplete="off" inputmode="search"><div class="org-l" id="orgL" hidden></div></div>`,
+-    {req,note:o?"Название взято из ЕГРЮЛ — именно так оно будет напечатано в справке":(req?"":"Необязательно: без организации справка выдаётся «по месту требования». ")+"Найдите организацию по ИНН — название подставится из ЕГРЮЛ без ошибок."})}
++  return field("org",label,o?`<div class="org-pick"><div><b>${esc(o.full)}</b><span>${esc(orgIds(o))}${o.address?", "+esc(o.address):""}</span></div><button class="btn btn-sm" data-a="orgx">Изменить</button></div>`
++    :`<div class="org"><input id="f_orgq" maxlength="300" aria-label="Поиск организации" placeholder="Название, ИНН, ИНН/КПП или ОГРН" autocomplete="off" inputmode="search"><div class="org-l" id="orgL" aria-live="polite" hidden></div></div>`,
++    {req,note:o?"Название взято из ЕГРЮЛ — именно так оно будет напечатано в справке":(req?"":"Необязательно: без организации справка выдаётся «по месту требования». ")+"Для филиала укажите ИНН/КПП или название и город. Проверьте адрес перед отправкой."})}
+ /* периоды справки-вызова из графика учебного процесса (1С); прошедшие не показываем */
+ const callSched=()=>(prog().calls||[]).filter(x=>x.to>=isoD(new Date()));
+ const callPeriods=()=>formState&&formState.reason?callSched().filter(x=>x.reason===formState.reason):[];
+@@ -302,7 +305,7 @@ function recalc(){const F=formState,c=F&&svcOf(F.svc);if(!c||!c.app)return;
+ function check(){const F=formState,c=svcOf(F.svc),E={};
+   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(F.email))E.email="Укажите почту — на неё придут уведомления о заявке";
+   const K=F.svc==="study"?ME.kinds[F.kind]:null;
+-  if((K&&K.org==="required"||F.svc==="call")&&!F.org)E.org="Выберите организацию по ИНН";
++  if((K&&K.org==="required"||F.svc==="call")&&!F.org)E.org="Выберите организацию из списка";
+   if(F.svc==="call"){if(!F.reason)E.reason="Выберите основание вызова из списка";else if(callPeriods().length){if(!F.call)E.call="Выберите период по графику учебного процесса"}
+     else{if(!F.from)E.from="Укажите дату начала";if(!F.to)E.to="Укажите дату окончания";if(F.from&&F.to&&F.to<F.from)E.to="Дата окончания раньше даты начала"}}
+   if(["income","income2"].includes(F.svc)){if(!F.from)E.from="Выберите месяц";if(!F.to)E.to="Выберите месяц";if(F.from&&F.to&&F.from>F.to)E.from="Начало периода позже окончания"}
+@@ -315,7 +318,7 @@ function check(){const F=formState,c=svcOf(F.svc),E={};
+   if(c.app&&F.step===3&&!F.files.length&&!F.keep.length)E.files="Приложите подписанное заявление (PDF)";
+   F.errors=E;return !Object.keys(E).length}
+ function showErrors(){renderForm();const er=document.querySelector(".f.bad");if(er)er.scrollIntoView({block:"center",behavior:"smooth"})}
+-const payload=()=>{const F=formState;return {svc:F.svc,program:prog().id,kind:F.kind,inn:F.org?F.org.inn:"",qty:F.qty,from:F.from,to:F.to,ord:F.ord,call:F.call,reason:F.reason,boss:F.boss,
++const payload=()=>{const F=formState;return {svc:F.svc,program:prog().id,kind:F.kind,inn:F.org?.inn||"",kpp:F.org?.kpp||"",ogrn:F.org?.ogrn||"",qty:F.qty,from:F.from,to:F.to,ord:F.ord,call:F.call,reason:F.reason,boss:F.boss,
+   fields:F.fields,email:F.email,phone:F.phone,keep_files:F.keep.map(f=>f.stored)}};
+ function showPaper(html,title,confirm){const ecp=formState&&formState.svc==="study";
+   openSheet(`<div class="sheet-h"><h2>${esc(title)}</h2><button class="x" data-x aria-label="Закрыть">×</button></div>
+@@ -339,7 +342,7 @@ async function submit(){const F=formState;if(F.busy)return;F.busy=true;renderFor
+ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
+   const k=e.target.closest("[data-kind]");if(k){readForm();F.kind=k.dataset.kind;F.errors={};renderForm();return}
+   const rm=e.target.closest("[data-rm]");if(rm){const id=rm.dataset.rm;if(id[0]==="k")F.keep.splice(+id.slice(1),1);else F.files.splice(+id.slice(1),1);renderForm();return}
+-  const pick=e.target.closest("[data-org]");if(pick&&!pick.disabled){readForm();F.org=(F._orgs||[]).find(o=>o.inn===pick.dataset.org);delete F.errors.org;renderForm();return}
++  const pick=e.target.closest("[data-org]");if(pick&&!pick.disabled){readForm();F.org=(F._orgs||[])[Number(pick.dataset.org)];delete F.errors.org;renderForm();return}
+   const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;readForm();
+   if(a==="back"){formState=null;render();return}
+   if(a==="orgx"){F.org=null;renderForm();setTimeout(()=>{const x=$("#f_orgq");if(x)x.focus()},0);return}
+@@ -353,7 +356,7 @@ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
+ 
+ function innOk(s){if(!/^(\d{10}|\d{12})$/.test(s))return false;const d=s.split("").map(Number),c=w=>w.reduce((a,x,i)=>a+x*d[i],0)%11%10;
+   return s.length===10?c([2,4,10,3,5,9,4,6,8])===d[9]:c([7,2,4,10,3,5,9,4,6,8])===d[10]&&c([3,7,2,4,10,3,5,9,4,6,8])===d[11]}
+-let orgT;
++let orgT, orgSeq=0;
+ $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
+   if(e.target.id==="f_qty"&&+e.target.value>ME.limit){e.target.value=ME.limit;toast(`Не больше ${ME.limit} экземпляров в одной заявке`)}
+   if(F.step===1&&svcOf(F.svc).app&&e.target.id&&e.target.id.startsWith("f_")){readForm()}
+@@ -361,16 +364,53 @@ $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
+   if(e.target.id==="f_reason"&&F.svc==="call"){readForm();F.call="";delete F.errors.reason;delete F.errors.call;renderForm();return}
+   if(e.target.id==="f_qty"){const n=Number(e.target.value),er=e.target.value===""?"":qtyErr(n),box=e.target.closest(".f");
+     box.classList.toggle("bad",!!er);let s=box.querySelector(".err");if(er){if(!s){s=document.createElement("span");s.className="err";box.appendChild(s)}s.textContent=er}else if(s)s.remove();return}
+-  if(e.target.id!=="f_orgq")return;const v=e.target.value.trim(),L=$("#orgL"),digits=/^\d+$/.test(v);
+-  const msg=(t,cls="note")=>{L.innerHTML=`<div style="padding:9px 12px" class="${cls}">${t}</div>`;L.hidden=false};
+-  clearTimeout(orgT);if(v.length<2){L.hidden=true;return}
+-  if(digits&&(v.length===10||v.length===12)&&!innOk(v)){msg("В ИНН ошибка: не сходится контрольная цифра. Проверьте ИНН — его можно узнать в организации или на её сайте.","err");return}
+-  if(digits&&v.length>12){msg("ИНН — это 10 цифр у организации или 12 цифр у ИП.","err");return}
+-  orgT=setTimeout(async()=>{let R=[];try{R=(await api("api/orgs?q="+encodeURIComponent(v))).items}catch(x){msg(esc(x.message),"err");return}
+-    if(!formState||!$("#orgL"))return;F._orgs=R;const dead=o=>["LIQUIDATED","LIQUIDATING","BANKRUPT"].includes(o.status);
+-    L.innerHTML=R.length?R.map(o=>`<button type="button" data-org="${esc(o.inn)}"${dead(o)?" disabled":""}><b>${esc(o.name)}</b><span>ИНН ${esc(o.inn)}${o.address?", "+esc(o.address):""}</span>${dead(o)?`<span class="err">Организация ликвидирована по данным ЕГРЮЛ — выбрать нельзя</span>`:""}</button>`).join("")
+-      :`<div style="padding:9px 12px" class="note">${digits&&v.length>=10?"Организация с таким ИНН не найдена в ЕГРЮЛ. Проверьте цифры.":"Ничего не найдено. Попробуйте поиск по ИНН — так надёжнее."}${ME.demo?"<br>Демо-справочник: введите «7700» или «демо».":""}</div>`;
+-    L.hidden=false},250)});
++  if(e.target.id!=="f_orgq")return;
++  const v=e.target.value.trim(), L=$("#orgL"), seq=++orgSeq;
++  const current=()=>seq===orgSeq && formState===F && L.isConnected;
++  const msg=(t,cls="note")=>{
++    L.innerHTML=`<div style="padding:9px 12px" class="${cls}">${esc(t)}</div>`;
++    L.hidden=false;
++  };
++  clearTimeout(orgT);
++  F._orgs=[];
++  L.hidden=true;
++  if(v.length<2)return;
++  if(!ME.demo && /^\d+$/.test(v)){
++    if(![10,12,13,15].includes(v.length)){
++      msg("Введите ИНН (10 или 12 цифр), ОГРН (13) или ОГРНИП (15).");
++      return;
++    }
++    if(v.length<=12 && !innOk(v)){
++      msg("Проверьте контрольную цифру ИНН или продолжите ввод ОГРН.","err");
++      return;
++    }
++  }
++  if(/^\d+\s*\//.test(v) && !/^\d{10}\s*\/\s*\d{4}[A-Za-z0-9]{2}\d{3}$/.test(v)){
++    msg("Укажите 10 цифр ИНН и 9 знаков КПП через /.");
++    return;
++  }
++  orgT=setTimeout(async()=>{
++    if(!current())return;
++    msg("Ищем организацию…");
++    try{
++      const {items}=await api("api/orgs?q="+encodeURIComponent(v));
++      if(!current())return;
++      F._orgs=items;
++      if(!items.length){
++        msg("Совпадений нет. Проверьте реквизиты или попробуйте название и город.");
++        return;
++      }
++      L.innerHTML=items.map((o,i)=>{
++        const type=o.branch_type==="BRANCH"?"Филиал":o.branch_type==="MAIN" && o.kpp?"Головная организация":"";
++        const detail=[type,orgIds(o),o.address,o.status==="REORGANIZING"?"Идёт реорганизация":""].filter(Boolean).join(" · ");
++        return `<button type="button" data-org="${i}"${o.blocked?" disabled":""}><b>${esc(o.name||o.full)}</b><span>${esc(detail)}</span>${o.blocked?`<span class="err">${esc(o.blocked)}</span>`:""}</button>`;
++      }).join("");
++      L.hidden=false;
++    }catch(x){
++      if(current())msg(x.status?x.message:"Ошибка связи. Повторите поиск.","err");
++    }
++  },400);
++});
+ $("#vNew").addEventListener("change",e=>{const F0=formState;if(F0&&F0.step===1&&svcOf(F0.svc).app&&e.target.tagName==="SELECT"){readForm();
+     const fl=(ME.forms[svcOf(F0.svc).t]||{}).fields||[],k=e.target.id.slice(2),me=fl.find(f=>f.k===k);
+     if(me&&(me.other||fl.some(f=>f.dep===k||f.course===k||f.nmin&&f.nmin.by===k||f.show&&f.show.by===k))){let ch=k;fl.forEach(f=>{if(f.dep===ch||f.course===k){if(!srcOpts(f,F0.fields).includes(F0.fields[f.k]))F0.fields[f.k]="";if(f.dep===ch)ch=f.k}});
+diff --git a/static/staff.html b/static/staff.html
+index 754cb93..b31cbc7 100644
+--- a/static/staff.html
++++ b/static/staff.html
+@@ -2,4 +2,4 @@
+ <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>МФЦ | Рабочая среда</title><link rel="stylesheet" href="static/staff.css?v=2"></head>
+ <body><main id="login" class="login" hidden><div class="brand">МФЦ <span>Рабочая среда</span></div><h1>Вход для сотрудников</h1><p class="muted">Используйте служебную учётную запись.</p><form id="login-form"><label>Логин<input name="login" autocomplete="username" required></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Войти</button></form><p id="login-error" role="alert"></p></main>
+ <div id="workspace" class="layout" hidden><aside><div class="brand">МФЦ <span>Рабочая среда</span></div><nav aria-label="Разделы"><button data-tab="orders">Заявки</button><button data-tab="reviews">Отзывы</button><button data-tab="settings">Настройки</button><button data-tab="kug">Учебный график</button><a id="admin-link" href="./admin" hidden>Администрирование</a></nav><div class="side-foot">Студенческий МФЦ</div></aside><div class="content"><header><div><span class="eyebrow">Рабочее пространство</span><h1 id="page-title">Заявки</h1></div><div class="identity"><div><strong id="user-name"></strong><small id="user-role"></small></div><button id="logout" type="button">Выйти</button></div></header><p id="notice" role="status" aria-live="polite"></p><section id="panel" aria-live="polite"></section></div></div>
+-<noscript>Для работы кабинета необходим JavaScript.</noscript><script src="static/staff.js?v=2" defer></script></body></html>
++<noscript>Для работы кабинета необходим JavaScript.</noscript><script src="static/staff.js?v=3" defer></script></body></html>
+diff --git a/static/staff.js b/static/staff.js
+index f71e077..82352be 100644
+--- a/static/staff.js
++++ b/static/staff.js
+@@ -85,9 +85,62 @@ async function orders(signal){
+ }
+ async function reviews(signal){const r=await api("staff/reviews",{signal}),root=el("div"),metrics=el("div",null,"cards");for(const [label,val] of [["Средняя оценка",r.avg??"—"],["Отзывов",r.n??0]]){const c=card(label);c.append(el("div",val,"metric"));metrics.append(c)}root.append(metrics);const c=card("Отзывы по услугам");c.append(table(["Заявка","Услуга","Оценка","Отзыв","Дата"],(r.items||[]).map(x=>[x.id,x.title,x.rating,el("div",x.review||"—","detail"),x.review_at])));root.append(c);return root}
+ const numeric={limit:["Лимит заявок",1,3],keep_days:["Дней до архива",0,90],need_days:["Рабочих дней на исправление",0,10],income_days:["Дней для справок о доходах",0,7]};
+-async function settings(signal){const r=await api("staff/settings",{signal}),root=el("div"),c=card("Параметры работы");c.append(table(["Настройка","Значение"],Object.entries(numeric).map(([k,v])=>[v[0],r.settings?.[k]])));root.append(c);const catalog=card("Каталог услуг");catalog.append(table(["Код","Услуга","Категория","Доступ"],(r.services||[]).map(s=>[s.id,s.t,s.g,(s.levels||[]).join(", ")])));root.append(catalog);return root}
++function dadataCard(signal){
++ const root=card("DaData · Справочник организаций");
++ const status=el("p","Загружаем настройки…","muted"),key=el("input");
++ key.type="password";key.autocomplete="off";key.maxLength=256;
++ key.placeholder="Вставьте новый API-ключ";key.spellcheck=false;
++ const check=el("button","Проверить подключение"),save=el("button","Сохранить ключ","primary");
++ check.type=save.type="button";
++ const row=el("div",null,"toolbar"),result=el("p");
++ result.setAttribute("role","status");
++ row.append(field("API-ключ DaData",key),check,save);
++ root.append(status,row,el("p","Оставьте поле пустым для проверки действующего ключа. При сохранении новый ключ проверяется повторно.","muted"),result);
++ let ready=false,busy=false,configured=false;
++ function controls(){
++  key.disabled=busy||!ready;
++  check.disabled=key.disabled||(!configured&&!key.value.trim());
++  save.disabled=key.disabled||!key.value.trim();
++ }
++ function report(text,bad=false){
++  result.textContent=text;
++  result.className=bad?"pill error":"";
++ }
++ async function run(op=""){
++  if(busy||signal.aborted)return;
++  busy=true;controls();
++  const token=key.value.trim();
++  try{
++   if(op==="save"&&!await requestConfirmation("Сохранить ключ DaData для всего МФЦ?","Сохранить",signal))return;
++   if(signal.aborted)return;
++   if(op)report(op==="save"?"Проверяем и сохраняем…":"Проверяем подключение…");
++   const data=await api("staff/dadata"+(op?"/"+op:""),op?{method:"POST",json:{token},signal}:{signal});
++   if(signal.aborted)return;
++   ready=true;configured=data.configured;
++   status.textContent=({cabinet:"Ключ задан в личном кабинете",server:"Ключ задан на сервере",
++    none:"Ключ ещё не задан",error:"Ошибка чтения ключа на сервере"})[data.source];
++   if(op==="save"){key.value="";report("Ключ сохранён. Поиск организаций подключён.")}
++   if(op==="check")report(token?"Подключение работает. Новый ключ ещё не сохранён.":"Подключение работает.");
++  }catch(e){
++   if(signal.aborted)return;
++   if(!op)status.textContent="Настройки DaData недоступны";
++   report(e.status?e.message:"Ответ сервера не получен. Обновите страницу и проверьте подключение.",true);
++  }finally{busy=false;controls()}
++ }
++ key.addEventListener("input",()=>{report("");controls()});
++ check.onclick=()=>run("check");save.onclick=()=>run("save");
++ const clear=()=>{key.value="";controls()};
++ window.addEventListener("pagehide",clear,{signal});
++ signal.addEventListener("abort",clear,{once:true});
++ controls();
++ if(location.protocol==="https:")run();
++ else status.textContent="Для работы с ключом откройте кабинет через HTTPS.";
++ return root;
++}
++async function settings(signal){const r=await api("staff/settings",{signal}),root=el("div"),c=card("Параметры работы");c.append(table(["Настройка","Значение"],Object.entries(numeric).map(([k,v])=>[v[0],r.settings?.[k]])));root.append(c);const catalog=card("Каталог услуг");catalog.append(table(["Код","Услуга","Категория","Доступ"],(r.services||[]).map(s=>[s.id,s.t,s.g,(s.levels||[]).join(", ")])));root.append(catalog);if(me.role==="admin"&&r.can_edit)root.prepend(dadataCard(signal));return root}
+ async function kug(signal){const r=await api("staff/kug",{signal}),root=el("div"),c=card("Загруженный график");c.append(el("p",r.file?"Файл: "+r.file+" · строк: "+r.rows+" · групп: "+Object.keys(r.groups||{}).length:"График пока не загружен"));const a=el("a","Скачать шаблон XLSX");a.href="./api/staff/kug/template";c.append(a);root.append(c);const rows=Object.entries(r.groups||{}).map(([k,v])=>[k,el("div",JSON.stringify(v),"detail")]);const group=card("Группы");group.append(table(["Группа","График"],rows));root.append(group);if(me.role==="admin"){const upload=card("Загрузка графика"),form=el("form",null,"toolbar"),file=el("input");file.type="file";file.accept=".xlsx,.csv";file.required=true;const b=el("button","Загрузить","primary");form.append(field("Файл XLSX или CSV",file),b);form.addEventListener("submit",async e=>{e.preventDefault();const selected=file.files[0];if(!selected)return;try{if(!await requestConfirmation("Заменить текущий учебный график?","Заменить",signal))return;b.disabled=true;const data=new FormData();data.append("files",selected);const result=await api("staff/kug",{method:"POST",form:data});if(signal.aborted)return;await open(active);msg("Загружено строк: "+result.rows+" · групп: "+result.groups+" · предупреждений: "+(result.warn_total||0))}catch(e){msg(e.message,true)}finally{b.disabled=false}});upload.append(form);root.prepend(upload)}return root}
+ async function admin(signal){const r=await api("staff/settings",{signal});if(!r.can_edit)throw Error("Требуются права администратора");const root=el("div"),c=card("Параметры МФЦ"),grid=el("div",null,"settings-grid");for(const [key,[label,min,max]] of Object.entries(numeric)){const f=el("form"),input=el("input");input.type="number";input.required=true;input.min=min;input.max=max;input.step=1;input.value=r.settings[key];const b=el("button","Сохранить");f.append(field(label,input),b);f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;try{if(!input.checkValidity())return;await api("staff/settings",{method:"POST",json:{key,value:Number(input.value)}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});grid.append(f)}c.append(grid);root.append(c);
++ root.prepend(dadataCard(signal));
+  const advanced=card("Расширенные настройки"),g=el("div",null,"settings-grid");advanced.append(el("p","Редактирование JSON для опытного администратора. Изменения применяются к каталогу и формам студентов; проверяйте данные перед сохранением.","muted"));
+  for(const [key,label] of Object.entries({access:"Доступность услуг",signers:"Подписанты",forms:"Шаблоны заявлений",extra:"Дополнительные заявления",holidays:"Нерабочие дни"})){const f=el("form"),area=el("textarea");area.value=JSON.stringify(r.settings[key],null,2);const b=el("button","Сохранить");f.append(field(label,area),b);f.addEventListener("submit",async e=>{e.preventDefault();try{const value=JSON.parse(area.value);if(!await requestConfirmation("Применить изменения: "+label+"?","Применить",signal))return;b.disabled=true;await api("staff/settings",{method:"POST",json:{key,value}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});g.append(f)}advanced.append(g);root.append(advanced);const k=card("Календарный учебный график");k.append(action("Перейти к загрузке КУГ",()=>open("kug")));root.append(k);return root}
+ (async()=>{try{me=await api("me");showWorkspace()}catch(e){setLogin(e.status===401?"":e.message)}})();
+diff --git a/tests/test_dadata_party.py b/tests/test_dadata_party.py
+new file mode 100644
+index 0000000..0b1d960
+--- /dev/null
++++ b/tests/test_dadata_party.py
+@@ -0,0 +1,189 @@
++import asyncio
++import unittest
++from unittest.mock import AsyncMock, Mock, patch
++
++from aiohttp import web
++from aiohttp.test_utils import TestServer, make_mocked_request
++
++from lk import dadata_party as provider, web as lk_web
++from lk.egrul import Egrul
++from lk.orders import Orders
++from lk.onec_portalmfc import PortalMfc
++from lk.config import DEFAULTS
++
++INN = "7700000016"
++MAIN = "770001001"
++BRANCH = "540602001"
++OGRN = "1234567890123"
++
++
++def row(kpp=MAIN, status="ACTIVE"):
++    branch = kpp != MAIN
++    return {"data": {"inn": INN, "ogrn": OGRN, "kpp": kpp,
++                     "name": {"short_with_opf": "Тест", "full_with_opf": "Филиал Тест" if branch else "Головная Тест"},
++                     "state": {"status": status}, "address": {"value": "Тестовый адрес"},
++                     "branch_type": "BRANCH" if branch else "MAIN"}}
++
++
++class DirectoryTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.body = {"suggestions": [row(), row(BRANCH)]}
++        self.calls = []
++        self.code = 200
++
++        async def handler(req):
++            self.calls.append((req.path, await req.json(), req.headers.get("Authorization")))
++            return web.json_response(self.body, status=self.code)
++
++        app = web.Application()
++        app.router.add_post("/{method}/party", handler)
++        server = TestServer(app)
++        await server.start_server()
++        self.addAsyncCleanup(server.close)
++        self.enterContext(patch.object(provider, "BASE", str(server.make_url("/"))))
++        self.client = provider.Directory("test-only")
++        self.addAsyncCleanup(self.client.close)
++
++    async def test_names_and_minimal_request(self):
++        rows = await self.client.search("   Тест   Москва ")
++        self.assertEqual(self.calls, [("/suggest/party", {"query": "Тест Москва", "count": 8}, "Token test-only")])
++        self.assertEqual(rows[1]["branch_type"], "BRANCH")
++
++    async def test_inn_and_ogrn(self):
++        for query in (INN, OGRN):
++            self.assertEqual(len(await self.client.search(query)), 2)
++            self.assertEqual(self.calls[-1][0], "/findById/party")
++            self.assertEqual(self.calls[-1][1]["query"], query)
++
++    async def test_kpp(self):
++        for sep in ("/", " / ", " "):
++            self.assertEqual([x["kpp"] for x in await self.client.search(INN+sep+BRANCH)], [BRANCH])
++        self.assertEqual(len(self.calls), 1)
++        self.assertEqual(self.calls[0][1]["kpp"], BRANCH)
++        selected = await self.client.resolve(INN, BRANCH, OGRN)
++        self.assertEqual(selected["full"], "Филиал Тест")
++        self.assertNotIn("blocked", selected)
++        self.assertEqual((await self.client.resolve(INN, MAIN, OGRN))["kpp"], MAIN)
++
++    async def test_invalid_or_ambiguous(self):
++        for choice in [(INN,), (INN, "999999999"), (INN, BRANCH, "1111111111111"),
++                       (INN, "bad"), ("xxxx",), (INN, [], OGRN)]:
++            with self.assertRaises(provider.InvalidChoice):
++                await self.client.resolve(*choice)
++
++    async def test_repeated_kpp(self):
++        self.body = {"suggestions": [row(BRANCH), row(BRANCH)]}
++        with self.assertRaises(provider.InvalidChoice):
++            await self.client.resolve(INN, BRANCH, OGRN)
++
++    async def test_sole_head_legacy(self):
++        self.body = {"suggestions": [row()]}
++        self.assertEqual((await self.client.resolve(INN))["kpp"], MAIN)
++
++    async def test_ip(self):
++        item = row()
++        item["data"].update(inn="770000006648", kpp=None, ogrn="123456789012345", branch_type=None)
++        self.body = {"suggestions": [item]}
++        self.assertEqual((await self.client.resolve("770000006648", "", "123456789012345"))["kpp"], "")
++
++    async def test_blocked(self):
++        self.client._ttl = 0
++        for item in [row(None)] + [row(MAIN, status) for status in ("LIQUIDATED","BANKRUPT","LIQUIDATING",None)]:
++            self.body = {"suggestions": [item]}
++            self.assertTrue((await self.client.search(INN))[0]["blocked"])
++            with self.assertRaises(provider.InvalidChoice):
++                await self.client.resolve(INN, MAIN, OGRN)
++
++    async def test_no_calls(self):
++        for q in ["", "т", "123", "12345678901234", "a"*301, INN+"/54"]:
++            self.assertEqual(await self.client.search(q), [])
++        with self.assertRaises(provider.Unavailable):
++            await provider.Directory("").search("тест")
++        self.assertFalse(self.calls)
++
++    async def test_empty_vs_errors(self):
++        for self.body in [{}, None, {"suggestions": None}, {"suggestions": [{}]}]:
++            with self.assertRaises(provider.Unavailable):
++                await self.client.search(INN)
++        self.body = {"suggestions": []}
++        self.assertEqual(await self.client.search(INN), [])
++
++    async def test_http_errors_and_cooldown(self):
++        for self.code in [503, 429, 200]:
++            with self.assertRaises(provider.Unavailable):
++                await self.client.search(INN)
++        self.assertEqual(len(self.calls), 2)
++
++    async def test_cache(self):
++        self.client._capacity = 1
++        items, _ = await asyncio.gather(self.client.search(INN), self.client.search(INN))
++        items[0]["name"] = "изменено"
++        self.assertEqual((await self.client.search(INN))[0]["name"], "Тест")
++        self.assertEqual(len(self.calls), 1)
++        await self.client.search(OGRN)
++        await self.client.search(INN)
++        self.assertEqual(len(self.calls), 3)
++
++
++class LKTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.cfg = {"demo": False, "data_dir": ".", "egrul": {"provider": "dadata", "dadata_token": "fixture"}}
++        self.eg = Egrul(self.cfg, None)
++        self.addAsyncCleanup(self.eg.close)
++        self.eg.directory._request = AsyncMock(return_value=[provider._normalize(row()), provider._normalize(row(BRANCH))])
++        st = Mock()
++        st.all.return_value = {"limit": 5, "call_reasons": ["Сессия"]}
++        st.for_student.return_value = [{"id": s, "t": s} for s in ["call","study"]]
++        st.signer.return_value = {"pos": "Директор", "fio": "Тест"}
++        self.orders = Orders(self.cfg, None, st, None, self.eg)
++        self.orders.program = AsyncMock(return_value=({"fio": "Тест"}, {"id": "p", "level": "bak"}))
++
++    async def test_both_prints_and_payload(self):
++        for svc in ("study", "call"):
++            p = {"program":"p", "svc":svc, "kind":"gerb", "qty":1, "reason":"Сессия",
++                 "from":"2027-01-15", "to":"2027-01-25", "email":"test@example.org",
++                 "inn":INN, "kpp":BRANCH, "ogrn":OGRN, "org":{"full":"Подмена"}}
++            user = {"person":"test"}
++            prepared = await self.orders._prepare(user, p)
++            data, title, errors = prepared[-3:]
++            self.assertFalse(errors)
++            order = dict(id=1, person="test", program="p", svc=svc, title=title, created="2026-12-15", data=data)
++            person, prog = prepared[1:3]
++            html = (await self.orders.preview(user, p) if svc == "call"
++                    else self.orders.render(order, person, prog))
++            self.assertIn("Филиал Тест", html)
++            self.assertNotIn("Подмена", html)
++            out = await self.orders.payload(order)
++            self.assertEqual(out["org"]["kpp"], BRANCH)
++            self.assertEqual(out["org"]["full"], "Филиал Тест")
++            self.assertEqual(set(out["org"]), {"inn","kpp","ogrn","address","status","name","full"})
++            soap = PortalMfc(DEFAULTS)
++            soap.type_uids = {"study:gerb": "8bf56cbd-a262-4b66-a5b6-f112ef934a12",
++                              "call": "8bf56cbd-a262-4b66-a5b6-f112ef934a13"}
++            request = soap._create_payload(out)
++            self.assertEqual(request["Org"], {"Inn":INN, "Kpp":BRANCH, "Ogrn":OGRN,
++                                              "Name":"Тест", "Full":"Филиал Тест", "Address":"Тестовый адрес"})
++            self.assertEqual(request["LkId"], 1)
++        self.eg.directory._request.assert_awaited_once()
++
++    async def test_not_applicable(self):
++        await self.orders._prepare({"person":"test"}, {"svc":"study","kind":"ecp","inn":INN})
++        self.eg.directory._request.assert_not_awaited()
++
++    async def test_errors(self):
++        req = make_mocked_request("GET","/mfc/api/orgs")
++        for error, code in ((provider.Unavailable,503), (provider.InvalidChoice,422)):
++            response = await lk_web.mw(req, AsyncMock(side_effect=error("fixture")))
++            self.assertEqual(response.status, code)
++            self.assertNotIn("fixture", response.text)
++
++    async def test_demo_isolation(self):
++        self.cfg["egrul"]["provider"] = "demo"
++        with self.assertRaises(provider.Unavailable):
++            await Egrul(self.cfg, None).search("демо")
++        self.cfg["demo"] = True
++        self.assertTrue(await Egrul(self.cfg, None).search("демо"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_dadata_settings.py b/tests/test_dadata_settings.py
+new file mode 100644
+index 0000000..2257062
+--- /dev/null
++++ b/tests/test_dadata_settings.py
+@@ -0,0 +1,140 @@
++"""Проверки через сессию портала и локальный имитатор DaData."""
++import copy
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from aiohttp import web
++from aiohttp.test_utils import TestClient, TestServer
++
++from lk import dadata_party
++from lk.config import DEFAULTS
++from lk.web import make_app
++from portal_run import build_app
++
++
++class AdminSettingsTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.path = Path(self.tmp.name) / "secrets" / "dadata.token"
++        self.cfg = copy.deepcopy(DEFAULTS)
++        self.cfg.update(data_dir=self.tmp.name, public_url="https://test.invalid/mfc/", base_path="/mfc")
++        self.calls = []
++        self.good = "fixture-test-"+("a"*20)
++        self.other = "fixture-test-"+("b"*20)
++
++        async def handler(request):
++            self.calls.append((request.path, request.headers["Authorization"], await request.json()))
++            if request.headers["Authorization"] not in ("Token "+self.good, "Token "+self.other):
++                return web.json_response({}, status=403)
++            return web.json_response({"suggestions": [{"data": {
++                "inn": "7707083893", "kpp": "770001001", "ogrn": "1234567890123",
++                "state": {"status":"ACTIVE"}, "name":{"full_with_opf":"Тест"},
++                "branch_type":"MAIN"}}]})
++
++        fake = web.Application()
++        fake.router.add_post("/{method}/party", handler)
++        server = TestServer(fake)
++        await server.start_server()
++        self.addAsyncCleanup(server.close)
++        self.enterContext(patch.object(dadata_party, "BASE", str(server.make_url("/"))))
++        self.app = build_app(self.cfg)
++        self.client = TestClient(TestServer(self.app))
++        await self.client.start_server()
++        self.addAsyncCleanup(self.client.close)
++        self.url = "/mfc/api/staff/dadata"
++
++    async def login(self, role):
++        user = {"person":"test", "role":role, "name":"Тест"}
++        token = self.app._subapps[0]["auth"].start(user)
++        return {"Cookie":"lk_s="+token, "X-LK":"1"}
++
++    async def test_access(self):
++        self.assertEqual((await self.client.get(self.url)).status, 401)
++        ordinary = await self.login("staff")
++        for url in (self.url, "/mfc/admin"):
++            self.assertEqual((await self.client.get(url, headers=ordinary)).status, 403)
++        for action in ("/check","/save"):
++            response = await self.client.post(self.url+action, json={"token": self.good}, headers=ordinary)
++            self.assertEqual(response.status, 403)
++        admin = await self.login("admin")
++        self.assertEqual((await self.client.get("/mfc/admin", headers=admin)).status, 200)
++        del admin["X-LK"]
++        response = await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 403)
++        self.assertFalse(self.calls)
++
++    async def test_check_is_temporary(self):
++        admin = await self.login("admin")
++        response = await self.client.post(self.url+"/check", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertFalse((await response.json())["configured"])
++        self.assertFalse(self.path.exists())
++        self.assertEqual([x[0] for x in self.calls], ["/findById/party", "/suggest/party"])
++        for _, _, params in self.calls:
++            self.assertEqual(params, {"query":"7707083893", "count":5})
++
++    async def test_save_reload_and_rotate(self):
++        admin = await self.login("admin")
++        for token in (self.good, self.other):
++            response = await self.client.post(self.url+"/save", json={"token":token}, headers=admin)
++            self.assertEqual(response.status, 200)
++            self.assertEqual(await response.json(), {"configured":True,"source":"cabinet"})
++            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
++            result = await self.client.get("/mfc/api/orgs?q=7707083893", headers=admin)
++            self.assertEqual(result.status, 200)
++            self.assertEqual(self.calls[-1][1], "Token "+token)
++            self.assertEqual(self.calls[-1][2]["count"], 20)
++        await self.client.close()
++        app = make_app(self.cfg)
++        new = TestClient(TestServer(app))
++        await new.start_server()
++        self.addAsyncCleanup(new.close)
++        response = await new.get("/api/staff/dadata", headers=admin)
++        self.assertEqual(await response.json(), {"configured":True,"source":"cabinet"})
++        response = await new.post("/api/staff/dadata/check", json={}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertEqual(self.calls[-1][1], "Token "+self.other)
++        for record in app["db"].q("SELECT * FROM audit"):
++            self.assertNotIn("fixture-test-", str(dict(record)))
++
++    async def test_bad_key_preserves_active(self):
++        admin = await self.login("admin")
++        await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        for key in ("", "bad", "x"*32, ["test"], "z"*30+"\nheader"):
++            response = await self.client.post(self.url+"/save", json={"token":key}, headers=admin)
++            self.assertEqual(response.status, 422)
++            self.assertNotIn("x"*32, await response.text())
++        self.assertEqual(self.path.read_text(), self.good)
++        response = await self.client.post(self.url+"/check", json={}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertEqual(self.calls[-1][1], "Token "+self.good)
++
++    async def test_write_error(self):
++        admin = await self.login("admin")
++        with patch("lk.dadata_settings.os.replace", side_effect=OSError):
++            response = await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 422)
++        self.assertFalse(any(self.path.parent.iterdir()))
++        self.assertFalse((await (await self.client.get(self.url, headers=admin)).json())["configured"])
++
++    async def test_role_boundaries(self):
++        cfg = copy.deepcopy(self.cfg)
++        cfg["portal"]["enabled"] = False
++        app = make_app(cfg)
++        other = TestClient(TestServer(app))
++        await other.start_server()
++        self.addAsyncCleanup(other.close)
++        for role, status in (("admin",200), ("staff",403), ("student",403)):
++            session = app["auth"].start(dict(role=role, person="A1", name="Тест"))
++            result = await other.get("/api/staff/dadata", headers={"Cookie":"lk_s="+session})
++            self.assertEqual(result.status, status)
++
++    async def test_old_portal_has_no_admin_api(self):
++        cfg = copy.deepcopy(self.cfg)
++        cfg["portal"]["enabled"] = True
++        async with TestClient(TestServer(make_app(cfg))) as client:
++            self.assertEqual((await client.get("/api/staff/dadata")).status, 404)
++            self.assertEqual((await client.post("/api/staff/dadata/save", headers={"X-LK":"1"})).status, 404)
+diff --git a/tests/test_workspace_sso.py b/tests/test_workspace_sso.py
+index 7f35747..1002436 100644
+--- a/tests/test_workspace_sso.py
++++ b/tests/test_workspace_sso.py
+@@ -100,9 +100,19 @@ class TestWorkspaceSso(unittest.IsolatedAsyncioTestCase):
+                     self.assertEqual((await client.get("/mfc/api/orders?program=B", headers=student)).status, 403)
+                     self.assertEqual((await client.get("/mfc/staff", headers=student)).status, 403)
+                     self.assertEqual((await client.get("/mfc/portal-enter", headers=student)).status, 404)
++                    endpoint = "/mfc/api/staff/dadata"
++                    self.assertEqual((await client.get(endpoint, headers=student)).status, 403)
+                     staff = await exchange("staff", "portal:10", "001")
+                     self.assertEqual((await client.get("/mfc/", headers=staff, allow_redirects=False)).headers["Location"], "./staff")
+                     self.assertEqual((await client.get("/mfc/admin", headers=staff)).status, 403)
+                     self.assertEqual((await client.get("/mfc/api/orders", headers=student)).status, 401)
++                    self.assertEqual((await client.get(endpoint, headers=staff)).status, 403)
++                    for action in ("/check", "/save"):
++                        res = await client.post(endpoint + action, json={}, headers={**staff, "X-LK":"1"})
++                        self.assertEqual(res.status, 403)
+                     admin = await exchange("admin", "portal:10", None)
+                     self.assertEqual((await client.get("/mfc/admin", headers=admin)).status, 200)
++                    self.assertEqual((await client.get(endpoint, headers=admin)).status, 200)
++                    self.assertEqual((await client.get(endpoint, headers=staff)).status, 401)
++                    await exchange("student", "P10", "TEST-1")
++                    self.assertEqual((await client.get(endpoint, headers=admin)).status, 401)
