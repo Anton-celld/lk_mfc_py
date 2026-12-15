@@ -1,4 +1,5 @@
 """Чтение доступных типов заявлений из MFC_WebStudyAdditional по коду зачётной книги."""
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -112,6 +113,8 @@ class StudyAdditional(OneCSoap):
             }},
         }})
         self._cache = OrderedDict()
+        # Подключается веб-слоем: сопоставления администратора хранятся в БД МФЦ.
+        self.settings = None
 
     async def types_for(self, program):
         if not isinstance(program, str) or not program.strip():
@@ -130,19 +133,32 @@ class StudyAdditional(OneCSoap):
         return types
 
     def select(self, key, types):
-        """Единые правила для заявок и диагностического просмотра без записи."""
-        if key in self.uids:
+        """Тип выбирается только из доступных в ответе 1С для текущей зачётки."""
+        overrides = self.settings.db.setting("inquiry_type_uids") if self.settings is not None else None
+        if not isinstance(overrides, Mapping):
+            overrides = {}
+        if key in overrides and overrides[key]:
+            uid = valid_uid(overrides[key])
+            matches = {t.uid for t in types if t.uid == uid}
+        elif key not in overrides and key in self.uids:
             uid = valid_uid(self.uids[key])
             matches = {t.uid for t in types if t.uid == uid}
-        elif key in self.codes:
+        elif key not in overrides and key in self.codes:
             code = self.codes[key].strip()
             matches = {t.uid for t in types if t.code and t.code == code}
         elif key in _PREDEFINED:
             predefined, code, name = _PREDEFINED[key]
             matches = {t.uid for t in types if t.predefined == predefined}
             if not matches:
-                # Для старых публикаций без PredefinedDataName нужны оба точных реквизита.
+                # Для старых публикаций без PredefinedDataName: сначала код и название.
                 matches = {t.uid for t in types if not t.predefined and t.code == code and t.name == name}
+            if not matches:
+                # В некоторых базах код другой, а название справки совпадает.
+                # Сравниваем только полное название, без нечёткого поиска.
+                def norm(value):
+                    return " ".join(re.sub(r"[^0-9a-zа-я]+", " ", str(value).casefold().replace("ё", "е")).split())
+                matches = {t.uid for t in types if (not t.predefined or t.predefined == predefined)
+                           and norm(t.name) == norm(name)}
         else:
             raise InquiryTypeError(f"GetInquiryTypes: не настроено соответствие для услуги {key!r}")
         if not matches:
