@@ -132,7 +132,7 @@ def make_app(cfg):
                 markup + '</div></div></div><script src="' + script + '"></script></body></html>')
         response = web.Response(text=page, content_type="text/html")
         response.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'self' 'unsafe-inline'; "
-                                                       "script-src 'self'; base-uri 'none'; form-action 'none'")
+                                                       "script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'")
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
