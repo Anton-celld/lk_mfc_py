@@ -35,6 +35,8 @@ Python-микросервис личного кабинета студента �
 | `MFC_ONEC_TRANSPORT` | `http` либо `soap` |
 | `MFC_ONEC_BASE_URL` | Адрес HTTP-сервиса 1С |
 | `MFC_ONEC_WSDL` | Адрес защищённого WSDL (внутренняя сеть) |
+| `MFC_STUDY_AD_WSDL` | Второй WSDL для чтения типов заявлений по зачётке. [Настройка и проверка](docs/PORTALMFC_SOAP.md) |
+| `MFC_ONEC_TYPE_CODES` / `MFC_ONEC_TYPE_UIDS` | Явные связи с типами 1С по строковому коду или UUID |
 | `MFC_ONEC_LOGIN` / `MFC_ONEC_PASSWORD` | Техническая учётная запись для 1С |
 | `MFC_ONEC_TIMEOUT` | Тайм-аут обращения |
 | `MFC_ONEC_CA_FILE` | Файл доверенного корпоративного CA, если требуется |

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 
 from .onec import OneCError, OneCIndeterminate, OneCUnavailable
 from .onec_soap import OneCSoap
+from .onec_studyadditional import StudyAdditional
 
 
 # Подтверждённые имена SOAP-операций и параметров. Форму XDTO-ответов
@@ -39,6 +40,14 @@ class PortalMfc(OneCSoap):
         self.soap = dict(self.soap)
         self.soap["operations"] = {**PORTAL_OPERATIONS, **self.soap.get("operations", {})}
         self.type_uids = self.soap.get("type_uids") or {}
+        self.inquiry_types = StudyAdditional(self.c) if (self.c.get("study_ad") or {}).get("wsdl") else None
+
+    async def close(self):
+        try:
+            if self.inquiry_types is not None:
+                await self.inquiry_types.close()
+        finally:
+            await super().close()
 
     @staticmethod
     def _date(value):
@@ -84,6 +93,10 @@ class PortalMfc(OneCSoap):
 
     async def _portal(self, key, **context):
         value, spec = await self._invoke(key, **context)
+        # У GetMfcRequests оба массива XDTO необязательны. Пустой <return/>
+        # Zeep разбирает как None. Другие методы по-прежнему требуют поля ответа.
+        if key == "requests_list" and value is None:
+            return {"Error": [], "Request": []}
         return self._validate_errors(value, spec["method"])
 
     @staticmethod
@@ -144,9 +157,13 @@ class PortalMfc(OneCSoap):
         result["programs"] = programs
         return result
 
-    def _type_uid(self, payload):
+    async def _type_uid(self, payload):
         service = str(payload.get("service") or "")
         kind = str(payload.get("kind") or "")
+        if self.inquiry_types is not None:
+            return await self.inquiry_types.resolve(
+                payload["program"], service, kind, payload.get("_type_uid")
+            )
         key = f"{service}:{kind}" if kind else service
         uid = self.type_uids.get(key) or (self.type_uids.get(service) if not kind else None)
         if not uid:
@@ -163,7 +180,7 @@ class PortalMfc(OneCSoap):
         data = {target: value[key] for key, target in fields.items() if value.get(key) is not None}
         return data or None
 
-    def _create_payload(self, payload):
+    async def _create_payload(self, payload):
         """Перевести внутреннюю заявку ЛК в реальные поля XDTO Request."""
         if not isinstance(payload, Mapping):
             raise OneCError("PortalMfc: заявка должна быть объектом")
@@ -179,7 +196,7 @@ class PortalMfc(OneCSoap):
         result = {
             "LkId": lk_id, "PersonId": str(payload["person"]),
             "Program": str(payload["program"]), "Service": str(payload["service"]),
-            "TypeUID": self._type_uid(payload),
+            "TypeUID": await self._type_uid(payload),
         }
         fields = {
             "kind": "Kind", "qty": "Qty", "place": "Place", "reason": "Reason",
@@ -249,18 +266,23 @@ class PortalMfc(OneCSoap):
         return {}
 
     async def create_request(self, payload):
-        request = self._create_payload(payload)
+        # До начала записи тайм-аут справочника безопасно повторять в очереди.
+        request = await self._create_payload(payload)
         try:
             reply = await self._portal("request_create", payload=request)
         except OneCUnavailable as exc:
             raise OneCIndeterminate("Результат создания заявки в 1С неизвестен: нужна сверка") from exc
         try:
-            return self._request(reply.get("Request"))
+            result = self._request(reply.get("Request"))
+            if self.inquiry_types is not None:
+                result["_type_uid"] = request["TypeUID"]
+            return result
         except OneCError as exc:
             raise OneCIndeterminate("Создание заявки не вернуло ID: нужна сверка с 1С") from exc
 
     async def update_request(self, rid, payload):
-        reply = await self._portal("request_update", id=rid, payload=self._create_payload(payload))
+        request = await self._create_payload(payload)
+        reply = await self._portal("request_update", id=rid, payload=request)
         return self._request(reply.get("Request"))
 
     async def cancel_request(self, rid):

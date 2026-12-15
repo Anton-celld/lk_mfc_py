@@ -12,6 +12,7 @@ from pathlib import Path
 from . import catalog, dates, kug, paper, rules
 from .db import now
 from .onec import OneCError, OneCUnavailable, OneCIndeterminate, file_b64
+from .onec_studyadditional import InquiryTypeError
 
 log = logging.getLogger("lk.orders")
 from .catalog import FLOWS, STATUS, can_review, flow_of, is_final  # noqa: E402
@@ -41,6 +42,7 @@ class Orders:
     def __init__(self, cfg, db, settings, onec, egrul):
         self.cfg, self.db, self.st, self.onec, self.egrul = cfg, db, settings, onec, egrul
         self.up_dir = Path(cfg["data_dir"]) / "uploads"
+        self._pushing = set()
 
     # ---------------- данные из 1С (с запасной копией) ----------------
     async def person(self, pid):
@@ -257,6 +259,24 @@ class Orders:
             out.append({"name": Path(name).name[:120], "stored": stored, "size": len(data)})
         return out
 
+    async def _bind_type(self, program, service, data, previous=None):
+        """Только после проверки принадлежности программы и доступности услуги в ЛК."""
+        source = getattr(self.onec, "inquiry_types", None)
+        if source is None:
+            return True
+        if previous:
+            data["_type_uid"] = previous
+        try:
+            data["_type_uid"] = await source.resolve(str(program), service, data.get("kind"), previous)
+        except OneCUnavailable as exc:
+            # Сохраняем действующий режим отложенной отправки при сбое связи.
+            log.warning("Чтение GetInquiryTypes отложено: %s", exc)
+            return False
+        except InquiryTypeError as exc:
+            log.warning("Тип заявления МФЦ: %s", exc)
+            raise Denied("Для выбранной программы не удалось подтвердить тип заявления в 1С. Обратитесь в МФЦ.") from exc
+        return True
+
     async def create(self, user, p, files=()):
         s, person, prog, svc, tpl, data, title, err = await self._prepare(user, p)
         if svc.get("app"):
@@ -266,6 +286,7 @@ class Orders:
                 err["files"] = "Приложите подписанное заявление (PDF)"
         if err:
             raise Invalid(err)
+        ready = await self._bind_type(prog["id"], svc["id"], data)
         if svc.get("app"):
             data["_tpl"] = tpl  # шаблон на момент подачи — чтобы бланк не менялся задним числом
         status = "sign" if data.get("ecp") else "reg"
@@ -278,8 +299,8 @@ class Orders:
             data["files"] = self._save_files(oid, files)
             self.db.x("UPDATE orders SET data=? WHERE id=?", (json.dumps(data, ensure_ascii=False), oid))
         self.db.audit(user["person"], user["role"], "order_create", f"№{oid} {title}")
-        o = self._get(oid)
-        await self.push(o)
+        if ready:
+            await self.push(self._get(oid))
         return self.view(self._get(oid), s)
 
     async def update(self, user, oid, p, files=(), keep_files=None):
@@ -302,6 +323,7 @@ class Orders:
             data["_tpl"] = o["data"].get("_tpl") or tpl
         if err:
             raise Invalid(err)
+        ready = await self._bind_type(prog["id"], svc["id"], data, o["data"].get("_type_uid"))
         if svc.get("app"):
             data["files"] = self._save_files(oid, files, keep)
         data["_pending"] = "update" if o["onec_id"] else None
@@ -312,7 +334,8 @@ class Orders:
             prev = next((h["s"] for h in reversed(o["hist"]) if h["s"] != "need"), None)
             self._set_status(o, prev or FLOWS[flow_of(o)][0])
         self.db.audit(user["person"], user["role"], "order_edit", f"№{oid}")
-        await self.push(o)
+        if ready:
+            await self.push(o)
         return self.view(self._get(oid), s)
 
     async def cancel(self, user, oid):
@@ -381,6 +404,8 @@ class Orders:
         d = o["data"]
         out = {"lk_id": o["id"], "person": o["person"], "program": o["program"], "service": o["svc"], "title": o["title"],
                "created": o["created"], "contacts": {"email": d.get("email"), "phone": d.get("phone")}}
+        if d.get("_type_uid") and getattr(self.onec, "inquiry_types", None) is not None:
+            out["_type_uid"] = d["_type_uid"]
         for k in ("kind", "qty", "org", "place", "boss", "reason", "call", "signer", "foreign"):
             if d.get(k) is not None:
                 out[k] = d[k]
@@ -402,6 +427,11 @@ class Orders:
 
     async def push(self, o):
         """Отправить заказ (или его изменение/отмену) в 1С. Ошибка связи — не беда: уйдёт при синхронизации."""
+        # Синхронизация по расписанию и ручной запуск могут увидеть одну заявку,
+        # пока она ожидает ответ справочника или PortalMfc.
+        if o["id"] in self._pushing:
+            return False
+        self._pushing.add(o["id"])
         try:
             act = o["data"].get("_pending")
             if not o["onec_id"]:
@@ -409,8 +439,11 @@ class Orders:
                     self.db.x("UPDATE orders SET sync='sent' WHERE id=?", (o["id"],))
                     return True
                 r = await self.onec.create_request(await self.payload(o))
-                self.db.x("UPDATE orders SET onec_id=?, onec_number=?, sync='sent', sync_error='' WHERE id=?",
-                          (str(r["id"]), str(r.get("number") or ""), o["id"]))
+                # Заказ мог попасть в очередь до подключения второго WSDL.
+                # Записываем UUID и идентификатор 1С одной операцией.
+                self.db.x("UPDATE orders SET onec_id=?, onec_number=?, sync='sent', sync_error='', "
+                          "data=CASE WHEN ? IS NULL THEN data ELSE json_set(data,'$._type_uid',?) END WHERE id=?",
+                          (str(r["id"]), str(r.get("number") or ""), r.get("_type_uid"), r.get("_type_uid"), o["id"]))
                 st = self.onec.status(r.get("status"))
                 # Preserve the initial status assigned by the LK at submission.
                 # Subsequent changes are received from the 1C polling endpoint.
@@ -436,6 +469,8 @@ class Orders:
         except OneCError as e:
             log.warning("push %s: %s", o["id"], e)
             self.db.x("UPDATE orders SET sync='error', sync_error=? WHERE id=?", (str(e)[:300], o["id"]))
+        finally:
+            self._pushing.discard(o["id"])
         return False
 
     async def sync(self):

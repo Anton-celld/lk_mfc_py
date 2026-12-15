@@ -27,7 +27,8 @@ DEFAULTS = {
     "onec": {
         "transport": "http",          # http | soap — выбор транспорта 1С; НЕ межсервисного HTTP
         "wsdl": "",                  # адрес WSDL внутренней 1С (SOAP)
-        "soap": {"contract": "generic", "max_concurrent": 5, "operations": {}, "type_uids": {}},
+        "soap": {"contract": "generic", "max_concurrent": 5, "operations": {}, "type_uids": {}, "type_codes": {}},
+        "study_ad": {"wsdl": "", "user": "", "password": "", "timeout": None},
         "base_url": "",               # https://1c.example.ru/univer/hs/mfc/  (HTTP-сервис 1С)
         "user": "",                   # служебная учётка для HTTP-сервиса (Basic)
         "password": "",
@@ -83,6 +84,11 @@ ENV_OVERRIDES = {
     "MFC_ONEC_WSDL": ("onec", "wsdl"),
     "MFC_ONEC_SOAP_CONTRACT": ("onec", "soap", "contract"),
     "MFC_ONEC_TYPE_UIDS": ("onec", "soap", "type_uids"),
+    "MFC_ONEC_TYPE_CODES": ("onec", "soap", "type_codes"),
+    "MFC_STUDY_AD_WSDL": ("onec", "study_ad", "wsdl"),
+    "MFC_STUDY_AD_LOGIN": ("onec", "study_ad", "user"),
+    "MFC_STUDY_AD_PASSWORD": ("onec", "study_ad", "password"),
+    "MFC_STUDY_AD_TIMEOUT": ("onec", "study_ad", "timeout"),
     "MFC_ONEC_LOGIN": ("onec", "user"),
     "MFC_ONEC_TIMEOUT": ("onec", "timeout"),
     "MFC_ONEC_MAX_CONCURRENT": ("onec", "soap", "max_concurrent"),
@@ -103,13 +109,15 @@ def _env_overrides(c):
         for k in keys[:-1]:
             node = node[k]
         field = keys[-1]
-        if field == "type_uids":
+        if field in {"type_uids", "type_codes"}:
             try:
                 value = json.loads(value)
             except ValueError:
-                raise ValueError("MFC_ONEC_TYPE_UIDS должен быть JSON-объектом") from None
+                raise ValueError(f"{name} должен быть JSON-объектом") from None
             if not isinstance(value, dict):
-                raise ValueError("MFC_ONEC_TYPE_UIDS должен быть JSON-объектом")
+                raise ValueError(f"{name} должен быть JSON-объектом")
+            if field == "type_codes" and any(not isinstance(v, str) or not v.strip() for v in value.values()):
+                raise ValueError(f"{name}: укажите непустые коды строками с ведущими нулями")
         node[field] = int(value) if field in {"port", "timeout", "max_concurrent"} else value
 
 
