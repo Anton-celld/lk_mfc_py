@@ -178,7 +178,7 @@ function openOrder(id){const o=ORDERS.find(x=>x.id===id);if(!o)return;const p=pr
    ${canRate?`<div class="rev"><b>Отзыв о работе МФЦ</b><div class="stars" role="radiogroup" aria-label="Оценка">${[1,2,3,4,5].map(i=>`<button data-r="${i}" class="${(o._r||o.rating||0)>=i?"on":""}" role="radio" aria-checked="${(o._r||o.rating)===i}" aria-label="${i} из 5">★</button>`).join("")}<span class="note">${["Поставьте оценку","Очень плохо","Плохо","Нормально","Хорошо","Отлично"][o._r||o.rating||0]}</span></div>
      <textarea id="revTxt" class="inp" rows="3" maxlength="1000" placeholder="${(o._r||o.rating||5)<=3?"Расскажите, что пошло не так, — это поможет МФЦ":"Что понравилось, что можно улучшить (необязательно)"}">${esc(o._t??o.review??"")}</textarea>
      <div class="row"><button class="btn btn-sm btn-go" data-a="rev">${o.review_at?"Сохранить отзыв":"Отправить отзыв"}</button>${o.review_at?`<span class="note">Отзыв отправлен ${fmt(o.review_at)}</span>`:""}</div></div>`:""}
-   <div class="row">${cur==="signed"||(cur==="done"&&d.ecp)?`<a class="btn btn-go" href="${BASE}api/orders/${o.id}/document">Скачать справку (PDF)</a><a class="btn" href="${BASE}api/orders/${o.id}/signature">Скачать подпись (.sig)</a>`:""}
+   <div class="row">${cur==="signed"||(cur==="done"&&d.ecp)?`<button class="btn btn-go" data-a="download-pdf">Скачать справку (PDF)</button><button class="btn" data-a="download-sig">Скачать подпись (.sig)</button>`:""}
      ${d.app?`<button class="btn" data-a="blank">Бланк заявления</button>`:o.svc==="call"?`<button class="btn" data-a="blank">Справка-вызов</button>`:""}
      ${cur==="need"?`<button class="btn btn-go" data-a="fix">Исправить данные</button>`:""}
      ${cur==="reg"?`<button class="btn" data-a="edit">Изменить</button><button class="btn btn-del" data-a="cancel">${d.app?"Отозвать заявление":"Отменить заявку"}</button>`:""}
@@ -195,7 +195,9 @@ $("#sheetBody").addEventListener("click",async e=>{const id=+$("#sheetBody").dat
       Object.assign(o,x,{_r:0,_t:undefined});render();openOrder(id);toast("Спасибо за отзыв!");return}
     if(a==="cancel"){if(!b.dataset.sure){b.dataset.sure=1;b.textContent=o.data.app?"Точно отозвать?":"Точно отменить?";return}
       Object.assign(o,(await api(`api/orders/${id}/cancel`,{method:"POST"})).order);closeSheet();render();toast(o.data.app?"Заявление отозвано":"Заявка отменена");return}
-    if(a==="blank"){showPaper((await api(`api/orders/${id}/blank`)).html,o.svc==="call"?"Справка-вызов":"Бланк заявления");return}
+    if(a==="download-pdf"){fileOptions("api/orders/"+id+"/document","Справка PDF");return}
+    if(a==="download-sig"){fileOptions("api/orders/"+id+"/signature","Электронная подпись .sig");return}
+    if(a==="blank"){const r=await api(`api/orders/${id}/blank`);showPaper(r.html,o.svc==="call"?"Справка-вызов":"Бланк заявления",false,r.print_url);return}
     if(a==="edit"||a==="fix"||a==="again"){closeSheet();openForm(o.svc,a==="again"?null:o,o)}
   }catch(x){toast(x.message)}});
 
@@ -320,7 +322,24 @@ function check(){const F=formState,c=svcOf(F.svc),E={};
 function showErrors(){renderForm();const er=document.querySelector(".f.bad");if(er)er.scrollIntoView({block:"center",behavior:"smooth"})}
 const payload=()=>{const F=formState;return {svc:F.svc,program:prog().id,kind:F.kind,inn:F.org?.inn||"",kpp:F.org?.kpp||"",ogrn:F.org?.ogrn||"",qty:F.qty,from:F.from,to:F.to,ord:F.ord,call:F.call,reason:F.reason,boss:F.boss,
   fields:F.fields,email:F.email,phone:F.phone,keep_files:F.keep.map(f=>f.stored)}};
-function showPaper(html,title,confirm){const ecp=formState&&formState.svc==="study";
+/* Ссылки открываются за пределами iframe. Если sandbox запрещает новые вкладки,
+   сохраняем видимую прямую ссылку: браузерный alert/confirm не используется. */
+function fileOptions(path,title){
+  if(!path){toast("Печатная версия недоступна. Обновите страницу и повторите.");return}
+  const link=new URL(BASE+path,location.href).href;
+  openSheet('<div class="sheet-h"><h2>'+esc(title)+'</h2><button class="x" data-x aria-label="Закрыть">×</button></div>'+
+    '<div class="info">Откройте документ в отдельной вкладке. Для сохранения печатной версии используйте кнопку «Печать или сохранить в PDF». Если портал запрещает открытие вкладок, скопируйте ссылку ниже в адресную строку браузера.</div>'+
+    '<div class="row"><a class="btn btn-go" target="_blank" rel="noopener noreferrer" href="'+esc(link)+'">Открыть документ</a>'+
+    '<button class="btn" id="copyDoc" type="button">Скопировать ссылку</button></div>'+
+    '<label class="note">Прямая ссылка<input class="inp" id="docUrl" readonly value="'+esc(link)+'"></label>',true);
+  const input=$("#docUrl");
+  input.addEventListener("click",()=>input.select());
+  $("#copyDoc").onclick=async()=>{
+    try{await navigator.clipboard.writeText(link);toast("Ссылка скопирована")}
+    catch(e){input.focus();input.select();toast("Скопируйте выделенную ссылку сочетанием Ctrl+C")}
+  };
+}
+function showPaper(html,title,confirm,printUrl){const ecp=formState&&formState.svc==="study";
   openSheet(`<div class="sheet-h"><h2>${esc(title)}</h2><button class="x" data-x aria-label="Закрыть">×</button></div>
    ${confirm?`<div class="info">Так будет выглядеть справка${ecp?"":" (номер и дату присвоит МФЦ при регистрации)"}. Проверьте ФИО, курс, направление, ${ecp?"место предоставления":"организацию и даты"}.</div>
      <div class="warn"><b>Нашли ошибку в своих данных?</b> Не подтверждайте — сообщите в Студенческий МФЦ: ${mfcContacts()}. Данные исправят в 1С, и справка будет верной.</div>`:""}
@@ -329,7 +348,7 @@ function showPaper(html,title,confirm){const ecp=formState&&formState.svc==="stu
      <div class="row"><button class="btn btn-go" id="okGo" disabled>${ecp?"Подтвердить и отправить на подпись":"Подтвердить и отправить заявку"}</button><button class="btn" data-x>Вернуться к заявке</button></div>`
    :`<div class="row"><button class="btn btn-go" id="prn">Распечатать или сохранить в PDF</button></div><p class="note">В окне печати выберите принтер или «Сохранить как PDF».</p>`}`,true);
   if(confirm){$("#okChk").onchange=e=>$("#okGo").disabled=!e.target.checked;$("#okGo").onclick=()=>{closeSheet();submit()}}
-  else $("#prn").onclick=()=>window.print()}
+  else $("#prn").onclick=()=>fileOptions(printUrl,title)}
 async function submit(){const F=formState;if(F.busy)return;F.busy=true;renderForm();
   const fd=new FormData();fd.append("json",JSON.stringify(payload()));F.files.forEach(f=>fd.append("files",f,f.name));
   try{const o=(await api(F.edit?`api/orders/${F.edit}`:"api/orders",{method:"POST",form:fd})).order;
@@ -347,7 +366,7 @@ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
   if(a==="back"){formState=null;render();return}
   if(a==="orgx"){F.org=null;renderForm();setTimeout(()=>{const x=$("#f_orgq");if(x)x.focus()},0);return}
   if(a==="s1"){F.step=1;renderForm();return}if(a==="s2"){F.step=2;renderForm();return}
-  if(a==="blank"){try{showPaper((await api("api/preview",{method:"POST",json:payload()})).html,"Бланк заявления")}catch(x){toast(x.message)}return}
+  if(a==="blank"){try{const r=await api("api/preview",{method:"POST",json:payload()});showPaper(r.html,"Бланк заявления",false,r.print_url)}catch(x){toast(x.message)}return}
   if(!check()){showErrors();return}
   if(a==="nextstep"){F.step++;renderForm();return}
   if(a==="preview"){try{showPaper((await api("api/preview",{method:"POST",json:payload()})).html,"Проверьте справку перед отправкой",true)}
