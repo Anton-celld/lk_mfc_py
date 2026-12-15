@@ -160,7 +160,7 @@ class LKTests(unittest.IsolatedAsyncioTestCase):
             soap = PortalMfc(DEFAULTS)
             soap.type_uids = {"study:gerb": "8bf56cbd-a262-4b66-a5b6-f112ef934a12",
                               "call": "8bf56cbd-a262-4b66-a5b6-f112ef934a13"}
-            request = soap._create_payload(out)
+            request = await soap._create_payload(out)
             self.assertEqual(request["Org"], {"Inn":INN, "Kpp":BRANCH, "Ogrn":OGRN,
                                               "Name":"Тест", "Full":"Филиал Тест", "Address":"Тестовый адрес"})
             self.assertEqual(request["LkId"], 1)

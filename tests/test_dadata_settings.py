@@ -1,5 +1,6 @@
 """Проверки через сессию портала и локальный имитатор DaData."""
 import copy
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -82,7 +83,10 @@ class AdminSettingsTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post(self.url+"/save", json={"token":token}, headers=admin)
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"configured":True,"source":"cabinet"})
-            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.path.read_text(encoding="ascii"), token)
+            # В Windows st_mode не отражает права доступа ACL. В контейнере проверяем 0600.
+            if os.name == "posix":
+                self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
             result = await self.client.get("/mfc/api/orgs?q=7707083893", headers=admin)
             self.assertEqual(result.status, 200)
             self.assertEqual(self.calls[-1][1], "Token "+token)
