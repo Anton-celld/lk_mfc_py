@@ -3,6 +3,10 @@
 import asyncio
 import json
 import logging
+import html
+import re
+import secrets
+import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -18,6 +22,7 @@ from .dadata_party import InvalidChoice, Unavailable
 from .dadata_settings import DaDataSettings, SettingsError
 from .onec import make_onec, OneCError, OneCUnavailable
 from .orders import Denied, Invalid, Orders
+from .onec_studyadditional import InquiryTypeError, valid_uid
 from .workspace_auth import BINDING_COOKIE, COOKIE as WORKSPACE_COOKIE, WorkspaceAuth, workspace_http
 
 log = logging.getLogger("lk.web")
@@ -84,10 +89,53 @@ def make_app(cfg):
     db = DB(cfg["data_dir"])
     onec = make_onec(cfg)
     st = Settings(db)
+    if getattr(onec, "inquiry_types", None) is not None:
+        onec.inquiry_types.settings = st
     eg = Egrul(cfg, db)
     dadata = DaDataSettings(cfg, eg)
     auth = Auth(cfg, db, onec)
     od = Orders(cfg, db, st, onec, eg)
+    # Короткоживущие печатные представления предпросмотра, привязанные к студенту.
+    # В production с несколькими worker-процессами требуется общее хранилище.
+    print_pages = {}
+    print_prefix = (cfg.get("base_path") or "").rstrip("/") + "/"
+
+    def issue_print(person, markup):
+        current = time.monotonic()
+        for key, (expires, _, _) in list(print_pages.items()):
+            if expires <= current:
+                print_pages.pop(key, None)
+        while len(print_pages) >= 128:
+            print_pages.pop(next(iter(print_pages)))
+        token = secrets.token_urlsafe(24)
+        print_pages[token] = (current + 600, person, markup)
+        return "api/print/preview/" + token
+
+    def printable(markup, title):
+        safe_title = html.escape(title, quote=True)
+        css = html.escape(print_prefix + "static/app.css?v=20261029m", quote=True)
+        script = html.escape(print_prefix + "static/print.js?v=1", quote=True)
+        page = ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>' + safe_title + '</title><link rel="stylesheet" href="' + css + '">'
+                '<style>.print-toolbar{display:flex;align-items:center;gap:14px;'
+                'padding:16px;background:#fff;border-bottom:1px solid #ddd}'
+                '#sheet{display:block;position:static;background:#fff;padding:18px}'
+                '#sheet .sheet{display:block;position:static;max-height:none;'
+                'max-width:900px;margin:auto;overflow:visible;box-shadow:none}'
+                '@media print{.print-toolbar{display:none!important}'
+                '#sheet{padding:0!important}#sheet .sheet{margin:0;max-width:none}}'
+                '</style></head><body>'
+                '<div class="print-toolbar"><button id="print-trigger" type="button">'
+                'Печать или сохранить в PDF</button><span>В окне печати выберите «Сохранить как PDF».</span></div>'
+                '<div id="sheet"><div class="sheet"><div class="paper" id="printArea">' +
+                markup + '</div></div></div><script src="' + script + '"></script></body></html>')
+        response = web.Response(text=page, content_type="text/html")
+        response.headers["Content-Security-Policy"] = ("default-src 'none'; style-src 'self' 'unsafe-inline'; "
+                                                       "script-src 'self'; base-uri 'none'; form-action 'none'")
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     @web.middleware
     async def scoped_mw(r, handler):
         base = (cfg.get("base_path") or "").rstrip("/")
@@ -296,7 +344,21 @@ def make_app(cfg):
 
     async def preview(r):
         u = user(r, ("student",))
-        return J({"html": await od.preview(u, scoped(u, await r.json()))})
+        markup = await od.preview(u, scoped(u, await r.json()))
+        return J({"html": markup, "print_url": issue_print(u["person"], markup)})
+
+    async def print_preview(r):
+        u = user(r, ("student",))
+        token = r.match_info["token"]
+        entry = print_pages.get(token)
+        if entry is None or entry[0] <= time.monotonic() or entry[1] != u["person"]:
+            raise web.HTTPNotFound(text="Печатная версия устарела. Откройте её заново из ЛК.")
+        return printable(entry[2], "Печатная версия МФЦ")
+
+    async def print_order(r):
+        u = user(r, ("student",))
+        order_id = int(r.match_info["id"])
+        return printable(await od.blank(u, order_id), "Документ МФЦ №" + str(order_id))
 
     async def read_form(r):
         """Заказ приходит как multipart: поле json + файлы files (для заявлений)."""
@@ -340,7 +402,8 @@ def make_app(cfg):
 
     async def order_blank(r):
         u = user(r, ("student",))
-        return J({"html": await od.blank(u, int(r.match_info["id"]))})
+        order_id = int(r.match_info["id"])
+        return J({"html": await od.blank(u, order_id), "print_url": "api/print/orders/" + str(order_id)})
 
     async def order_doc(r):
         u = user(r, ("student",))
@@ -413,6 +476,57 @@ def make_app(cfg):
             return J({"error": str(exc)}, 422)
         db.audit(u["person"], u["role"], "dadata_" + action, "ok", _ip(r))
         return J(result)
+
+    async def staff_inquiry_types(r):
+        """Каталог видов заявлений из 1С и его сопоставления, только для администратора."""
+        u = user(r, ("admin",))
+        source = getattr(onec, "inquiry_types", None)
+        if source is None:
+            return J({"error": "Не настроено подключение MFC_STUDY_AD_WSDL."}, 409)
+        allowed = {"call", "study:gerb", "study:ecp", "study:umu"}
+        mapping = db.setting("inquiry_type_uids") or {}
+        if not isinstance(mapping, dict):
+            mapping = {}
+        if r.method == "POST":
+            if r.content_type != "application/json" or r.content_length is None or r.content_length > 1024:
+                return J({"error": "Проверьте формат запроса."}, 400)
+            body = await r.json()
+            if not isinstance(body, dict) or set(body) != {"program", "service", "uid"}:
+                return J({"error": "Проверьте поля запроса."}, 422)
+            program, service = str(body["program"]).strip(), str(body["service"])
+            if service not in allowed or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", program):
+                return J({"error": "Укажите корректные программу и услугу."}, 422)
+            selected = str(body["uid"]).strip()
+            if selected:
+                try:
+                    uid = valid_uid(selected)
+                except InquiryTypeError:
+                    return J({"error": "Некорректный вид справки."}, 422)
+                types = await source.types_for(program)
+                if uid not in {t.uid for t in types}:
+                    return J({"error": "Выбранный вид отсутствует среди доступных в 1С для этой программы."}, 422)
+                mapping[service] = uid
+            else:
+                mapping.pop(service, None)
+            db.set_setting("inquiry_type_uids", mapping)
+            db.audit(u["person"], u["role"], "inquiry_types", service, _ip(r))
+            return J({"ok": True, "mapping": mapping})
+        books = list(dict.fromkeys(str(x["program"]) for x in
+                                   db.q("SELECT program FROM orders ORDER BY id DESC LIMIT 100")))
+        response = {"mapping": mapping, "books": books, "items": [], "recommended": {}}
+        program = r.query.get("program", "").strip()
+        if program:
+            if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", program):
+                return J({"error": "Некорректный код зачётной книги."}, 422)
+            types = await source.types_for(program)
+            response["items"] = [{"uid": t.uid, "name": t.name, "code": t.code,
+                                  "predefined": t.predefined} for t in types]
+            for key in ("call", "study:gerb"):
+                try:
+                    response["recommended"][key] = source.select(key, types)
+                except InquiryTypeError:
+                    response["recommended"][key] = None
+        return J(response)
 
     async def staff_settings(r):
         u = user(r, ("staff", "admin"))
@@ -566,6 +680,8 @@ def make_app(cfg):
     R.add_get("/api/prikazy", prikazy)
     R.add_get("/api/orgs", orgs)
     R.add_post("/api/preview", preview)
+    R.add_get("/api/print/preview/{token}", print_preview)
+    R.add_get("/api/print/orders/{id:\\d+}", print_order)
     R.add_get("/api/orders", orders_list)
     R.add_post("/api/orders", order_create)
     R.add_get("/api/orders/{id:\\d+}", order_one)
@@ -583,6 +699,8 @@ def make_app(cfg):
         R.add_get("/api/staff/reviews", staff_reviews)
         R.add_get("/api/staff/dadata", dadata_api)
         R.add_post("/api/staff/dadata/{action:check|save}", dadata_api)
+        R.add_get("/api/staff/inquiry-types", staff_inquiry_types)
+        R.add_post("/api/staff/inquiry-types", staff_inquiry_types)
         R.add_get("/api/staff/settings", staff_settings)
         R.add_post("/api/staff/settings", staff_settings)
         R.add_post("/api/staff/sync", staff_sync)
