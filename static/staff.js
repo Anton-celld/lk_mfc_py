@@ -85,9 +85,62 @@ async function orders(signal){
 }
 async function reviews(signal){const r=await api("staff/reviews",{signal}),root=el("div"),metrics=el("div",null,"cards");for(const [label,val] of [["Средняя оценка",r.avg??"—"],["Отзывов",r.n??0]]){const c=card(label);c.append(el("div",val,"metric"));metrics.append(c)}root.append(metrics);const c=card("Отзывы по услугам");c.append(table(["Заявка","Услуга","Оценка","Отзыв","Дата"],(r.items||[]).map(x=>[x.id,x.title,x.rating,el("div",x.review||"—","detail"),x.review_at])));root.append(c);return root}
 const numeric={limit:["Лимит заявок",1,3],keep_days:["Дней до архива",0,90],need_days:["Рабочих дней на исправление",0,10],income_days:["Дней для справок о доходах",0,7]};
-async function settings(signal){const r=await api("staff/settings",{signal}),root=el("div"),c=card("Параметры работы");c.append(table(["Настройка","Значение"],Object.entries(numeric).map(([k,v])=>[v[0],r.settings?.[k]])));root.append(c);const catalog=card("Каталог услуг");catalog.append(table(["Код","Услуга","Категория","Доступ"],(r.services||[]).map(s=>[s.id,s.t,s.g,(s.levels||[]).join(", ")])));root.append(catalog);return root}
+function dadataCard(signal){
+ const root=card("DaData · Справочник организаций");
+ const status=el("p","Загружаем настройки…","muted"),key=el("input");
+ key.type="password";key.autocomplete="off";key.maxLength=256;
+ key.placeholder="Вставьте новый API-ключ";key.spellcheck=false;
+ const check=el("button","Проверить подключение"),save=el("button","Сохранить ключ","primary");
+ check.type=save.type="button";
+ const row=el("div",null,"toolbar"),result=el("p");
+ result.setAttribute("role","status");
+ row.append(field("API-ключ DaData",key),check,save);
+ root.append(status,row,el("p","Оставьте поле пустым для проверки действующего ключа. При сохранении новый ключ проверяется повторно.","muted"),result);
+ let ready=false,busy=false,configured=false;
+ function controls(){
+  key.disabled=busy||!ready;
+  check.disabled=key.disabled||(!configured&&!key.value.trim());
+  save.disabled=key.disabled||!key.value.trim();
+ }
+ function report(text,bad=false){
+  result.textContent=text;
+  result.className=bad?"pill error":"";
+ }
+ async function run(op=""){
+  if(busy||signal.aborted)return;
+  busy=true;controls();
+  const token=key.value.trim();
+  try{
+   if(op==="save"&&!await requestConfirmation("Сохранить ключ DaData для всего МФЦ?","Сохранить",signal))return;
+   if(signal.aborted)return;
+   if(op)report(op==="save"?"Проверяем и сохраняем…":"Проверяем подключение…");
+   const data=await api("staff/dadata"+(op?"/"+op:""),op?{method:"POST",json:{token},signal}:{signal});
+   if(signal.aborted)return;
+   ready=true;configured=data.configured;
+   status.textContent=({cabinet:"Ключ задан в личном кабинете",server:"Ключ задан на сервере",
+    none:"Ключ ещё не задан",error:"Ошибка чтения ключа на сервере"})[data.source];
+   if(op==="save"){key.value="";report("Ключ сохранён. Поиск организаций подключён.")}
+   if(op==="check")report(token?"Подключение работает. Новый ключ ещё не сохранён.":"Подключение работает.");
+  }catch(e){
+   if(signal.aborted)return;
+   if(!op)status.textContent="Настройки DaData недоступны";
+   report(e.status?e.message:"Ответ сервера не получен. Обновите страницу и проверьте подключение.",true);
+  }finally{busy=false;controls()}
+ }
+ key.addEventListener("input",()=>{report("");controls()});
+ check.onclick=()=>run("check");save.onclick=()=>run("save");
+ const clear=()=>{key.value="";controls()};
+ window.addEventListener("pagehide",clear,{signal});
+ signal.addEventListener("abort",clear,{once:true});
+ controls();
+ if(location.protocol==="https:")run();
+ else status.textContent="Для работы с ключом откройте кабинет через HTTPS.";
+ return root;
+}
+async function settings(signal){const r=await api("staff/settings",{signal}),root=el("div"),c=card("Параметры работы");c.append(table(["Настройка","Значение"],Object.entries(numeric).map(([k,v])=>[v[0],r.settings?.[k]])));root.append(c);const catalog=card("Каталог услуг");catalog.append(table(["Код","Услуга","Категория","Доступ"],(r.services||[]).map(s=>[s.id,s.t,s.g,(s.levels||[]).join(", ")])));root.append(catalog);if(me.role==="admin"&&r.can_edit)root.prepend(dadataCard(signal));return root}
 async function kug(signal){const r=await api("staff/kug",{signal}),root=el("div"),c=card("Загруженный график");c.append(el("p",r.file?"Файл: "+r.file+" · строк: "+r.rows+" · групп: "+Object.keys(r.groups||{}).length:"График пока не загружен"));const a=el("a","Скачать шаблон XLSX");a.href="./api/staff/kug/template";c.append(a);root.append(c);const rows=Object.entries(r.groups||{}).map(([k,v])=>[k,el("div",JSON.stringify(v),"detail")]);const group=card("Группы");group.append(table(["Группа","График"],rows));root.append(group);if(me.role==="admin"){const upload=card("Загрузка графика"),form=el("form",null,"toolbar"),file=el("input");file.type="file";file.accept=".xlsx,.csv";file.required=true;const b=el("button","Загрузить","primary");form.append(field("Файл XLSX или CSV",file),b);form.addEventListener("submit",async e=>{e.preventDefault();const selected=file.files[0];if(!selected)return;try{if(!await requestConfirmation("Заменить текущий учебный график?","Заменить",signal))return;b.disabled=true;const data=new FormData();data.append("files",selected);const result=await api("staff/kug",{method:"POST",form:data});if(signal.aborted)return;await open(active);msg("Загружено строк: "+result.rows+" · групп: "+result.groups+" · предупреждений: "+(result.warn_total||0))}catch(e){msg(e.message,true)}finally{b.disabled=false}});upload.append(form);root.prepend(upload)}return root}
 async function admin(signal){const r=await api("staff/settings",{signal});if(!r.can_edit)throw Error("Требуются права администратора");const root=el("div"),c=card("Параметры МФЦ"),grid=el("div",null,"settings-grid");for(const [key,[label,min,max]] of Object.entries(numeric)){const f=el("form"),input=el("input");input.type="number";input.required=true;input.min=min;input.max=max;input.step=1;input.value=r.settings[key];const b=el("button","Сохранить");f.append(field(label,input),b);f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;try{if(!input.checkValidity())return;await api("staff/settings",{method:"POST",json:{key,value:Number(input.value)}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});grid.append(f)}c.append(grid);root.append(c);
+ root.prepend(dadataCard(signal));
  const advanced=card("Расширенные настройки"),g=el("div",null,"settings-grid");advanced.append(el("p","Редактирование JSON для опытного администратора. Изменения применяются к каталогу и формам студентов; проверяйте данные перед сохранением.","muted"));
  for(const [key,label] of Object.entries({access:"Доступность услуг",signers:"Подписанты",forms:"Шаблоны заявлений",extra:"Дополнительные заявления",holidays:"Нерабочие дни"})){const f=el("form"),area=el("textarea");area.value=JSON.stringify(r.settings[key],null,2);const b=el("button","Сохранить");f.append(field(label,area),b);f.addEventListener("submit",async e=>{e.preventDefault();try{const value=JSON.parse(area.value);if(!await requestConfirmation("Применить изменения: "+label+"?","Применить",signal))return;b.disabled=true;await api("staff/settings",{method:"POST",json:{key,value}});if(!signal.aborted)msg(label+": сохранено")}catch(e){msg(e.message,true)}finally{b.disabled=false}});g.append(f)}advanced.append(g);root.append(advanced);const k=card("Календарный учебный график");k.append(action("Перейти к загрузке КУГ",()=>open("kug")));root.append(k);return root}
 (async()=>{try{me=await api("me");showWorkspace()}catch(e){setLogin(e.status===401?"":e.message)}})();

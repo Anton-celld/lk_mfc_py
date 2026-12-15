@@ -14,6 +14,8 @@ from .gateway_auth import GatewayAuth, GatewayError, program_for_book, recordboo
 from .catalog import LEVELS, STUDY_KINDS, Settings, clean_tpl
 from .db import DB, now
 from .egrul import Egrul
+from .dadata_party import InvalidChoice, Unavailable
+from .dadata_settings import DaDataSettings, SettingsError
 from .onec import make_onec, OneCError, OneCUnavailable
 from .orders import Denied, Invalid, Orders
 from .workspace_auth import BINDING_COOKIE, COOKIE as WORKSPACE_COOKIE, WorkspaceAuth, workspace_http
@@ -38,6 +40,11 @@ async def mw(request, handler):
         return J({"error": "Запрос отклонён"}, 403)
     try:
         resp = await handler(request)
+    except Unavailable:
+        resp = J({"error": "Справочник организаций временно недоступен. Повторите поиск позже."}, 503)
+    except InvalidChoice:
+        msg = "Не удалось подтвердить реквизиты. Выберите организацию или филиал заново."
+        resp = J({"error": msg, "errors": {"org": msg}}, 422)
     except Invalid as e:
         resp = J({"error": "Проверьте поля формы", "errors": e.errors}, 422)
     except Denied as e:
@@ -78,6 +85,7 @@ def make_app(cfg):
     onec = make_onec(cfg)
     st = Settings(db)
     eg = Egrul(cfg, db)
+    dadata = DaDataSettings(cfg, eg)
     auth = Auth(cfg, db, onec)
     od = Orders(cfg, db, st, onec, eg)
     @web.middleware
@@ -381,6 +389,31 @@ def make_app(cfg):
         user(r, ("staff", "admin"))
         return J(od.reviews())
 
+    async def dadata_api(r):
+        u = user(r, ("admin",))
+        if r.method in ("GET", "HEAD"):
+            return J(dadata.status())
+        if not (r.secure or str(cfg.get("public_url", "")).startswith("https://")):
+            return J({"error": "Для передачи ключа требуется HTTPS."}, 403)
+        if r.content_type != "application/json":
+            return J({"error": "Ожидается JSON."}, 415)
+        if r.content_length is None or r.content_length > 2048:
+            return J({"error": "Проверьте размер запроса."}, 400)
+        try:
+            body = json.loads(await r.read())
+        except (ValueError, UnicodeError):
+            body = None
+        if not isinstance(body, dict) or set(body) - {"token"}:
+            return J({"error": "Проверьте формат запроса."}, 400)
+        action = r.match_info["action"]
+        try:
+            result = await dadata.verify(body.get("token", ""), action == "save")
+        except SettingsError as exc:
+            db.audit(u["person"], u["role"], "dadata_" + action, "error", _ip(r))
+            return J({"error": str(exc)}, 422)
+        db.audit(u["person"], u["role"], "dadata_" + action, "ok", _ip(r))
+        return J(result)
+
     async def staff_settings(r):
         u = user(r, ("staff", "admin"))
         if r.method == "GET":
@@ -548,6 +581,8 @@ def make_app(cfg):
     if not portal_mode or workspace_mode:
         R.add_get("/api/staff/orders", staff_orders)
         R.add_get("/api/staff/reviews", staff_reviews)
+        R.add_get("/api/staff/dadata", dadata_api)
+        R.add_post("/api/staff/dadata/{action:check|save}", dadata_api)
         R.add_get("/api/staff/settings", staff_settings)
         R.add_post("/api/staff/settings", staff_settings)
         R.add_post("/api/staff/sync", staff_sync)
@@ -574,6 +609,7 @@ def make_app(cfg):
         t = asyncio.create_task(loop())
         yield
         t.cancel()
+        await eg.close()
         await onec.close()
     app.cleanup_ctx.append(background)
     return app

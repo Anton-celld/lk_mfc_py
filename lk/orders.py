@@ -175,7 +175,10 @@ class Orders:
         foreign = catalog.is_foreign(person)
         prikazy = await self.prikazy(user["person"], prog["id"]) if svc["id"] == "extract" else ()
         tpl = self.st.tpl(svc["t"], s) if svc.get("app") else None
-        org = await self.egrul.by_inn(p.get("inn")) if p.get("inn") else None
+        org = None
+        if svc["id"] == "call" or (svc["id"] == "study" and p.get("kind") == "gerb"):
+            if p.get("inn"):
+                org = await self.egrul.by_inn(p["inn"], p.get("kpp", ""), p.get("ogrn", ""))
         data, title, err = rules.validate(svc, p, settings=s, tpl=tpl, prikazy=prikazy, org=org, prog=prog, foreign=foreign)
         # справку-вызов по одному и тому же основанию можно заказывать несколько раз (решение МФЦ, 28.10.2026)
         doc = "call" if svc["id"] == "call" else data.get("kind") if svc["id"] == "study" else None
