@@ -1,29 +1,121 @@
-Subject: [PATCH] Выбор работодателя из DaData для справки-вызова и гербовой справки
+Subject: [PATCH] Выбор работодателя по ЕГРЮЛ и настройка подключения DaData в ЛК
 
 База lk_mfc_py, main 5f7da0ea281bdfe3e4a19c3ef3c432498bbf8a24.
+Полный патч. Если применяли прошлую версию, сначала откатите её старым файлом.
 Для проверки на отдельной копии ЛК из корня проекта
   git apply --check patches/mfc-dadata-egrul.patch
   git apply patches/mfc-dadata-egrul.patch
-  python -m unittest discover -s tests -p test_dadata_party.py
+  python -m unittest discover -s tests -p 'test_dadata*.py'
+  python -m unittest discover -s tests -p test_portal_sso.py
   node --check static/lk.js
+  node --check static/dadata.js
 Для отката незакоммиченных изменений на этой копии
   git apply -R --check patches/mfc-dadata-egrul.patch
   git apply -R patches/mfc-dadata-egrul.patch
 
-Для проверки с DaData передайте серверу MFC_EGRUL_PROVIDER=dadata и
-MFC_DADATA_TOKEN через переменные окружения. Секрет храните вне Git.
-Для автономных тестов ключ не нужен. Режим demo доступен только в демо-ЛК.
-На рабочем портале без настройки сервис поиска вернёт 503.
-Старый кэш по ИНН не используется. Изменений схемы БД и транспорта 1С нет.
-При неоднозначном выборе или отсутствии КПП у филиала автоподстановка
-заблокирована. До внедрения проверьте печать и обмен с тестовой базой 1С.
+Настройка в портале
+1. В закрытом .env укажите MFC_DADATA_ADMIN_IDS со списком точных ID 1С через
+   запятую (поле sub в подписанном билете МФЦ). Пример для стенда
+   MFC_DADATA_ADMIN_IDS=TEST_ADMIN_ID
+   Пустой список закрывает доступ. ID должен иметь вход в МФЦ через шлюз.
+   SSO сохраняет роль student. Другие права сотрудника не предоставляются.
+   При запуске вне портала используется штатная роль admin.
+2. Пересоберите сервис МФЦ на стенде с актуальным окружением и публичным HTTPS.
+   Откройте «Услуги МФЦ» → «Настройки» или /mfc/settings-dadata после входа.
+3. Вставьте API-ключ без префикса Token. Нажмите «Проверить подключение»,
+   затем «Сохранить ключ». При пустом поле проверяется действующий ключ.
+   Каждая операция заново проверяет findById/party и suggest/party по
+   контрольному ИНН. Для автономных тестов ключ не нужен.
+4. В одном запущенном экземпляре ЛК новый ключ действует сразу. Хранится
+   в закрытом файле /data/secrets/dadata.token (0600, без шифрования, внутри
+   постоянного тома mfc_data). Ограничьте доступ к тому и резервным копиям.
+   Этот файл имеет приоритет над MFC_EGRUL_PROVIDER=dadata и MFC_DADATA_TOKEN.
+   Для возврата к настройкам сервера переместите файл из тома в закрытое
+   хранилище и перезапустите сервис. Откат кода сам файл не удаляет.
+5. Не записывайте тела запросов к настройкам в журналы шлюза.
+   В режиме портала без ключа поиск вернёт 503. Демоданные доступны только
+   в демо-ЛК. Старый кэш по ИНН не используется. Изменений схемы БД и
+   транспорта 1С нет. Неоднозначный выбор или филиал без КПП отклоняется.
+   До внедрения проверьте печать и обмен с тестовой базой 1С.
 
+diff --git a/.env.example b/.env.example
+index f128b14..05e3a01 100644
+--- a/.env.example
++++ b/.env.example
+@@ -20,4 +20,6 @@ MFC_ONEC_PASSWORD=
+ # Поиск организаций по ИНН: demo или dadata (тогда нужен MFC_DADATA_TOKEN)
+ MFC_EGRUL_PROVIDER=demo
+ MFC_DADATA_TOKEN=
++# Точные идентификаторы 1С из подписанного sub через запятую. Пусто = доступ закрыт.
++MFC_DADATA_ADMIN_IDS=
+ MFC_VERSION=0.1.0
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 12fef82..ad84e34 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -29,6 +29,7 @@ services:
+       MFC_ONEC_PASSWORD: ${MFC_ONEC_PASSWORD:-}
+       MFC_EGRUL_PROVIDER: ${MFC_EGRUL_PROVIDER:-demo}
+       MFC_DADATA_TOKEN: ${MFC_DADATA_TOKEN:-}
++      MFC_DADATA_ADMIN_IDS: ${MFC_DADATA_ADMIN_IDS:-}
+       MFC_ALLOW_HTTP: ${MFC_ALLOW_HTTP:-false}
+     volumes:
+       - mfc_data:/data
+diff --git a/lk/dadata.html b/lk/dadata.html
+new file mode 100644
+index 0000000..f464f52
+--- /dev/null
++++ b/lk/dadata.html
+@@ -0,0 +1,43 @@
++<!doctype html>
++<html lang="ru">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Настройки DaData · Услуги МФЦ</title>
++  <link rel="stylesheet" href="static/app.css?v=20261029m">
++  <style>
++    main{max-width:680px;margin:0 auto;padding:32px 18px}
++    h1{font-size:26px;margin:24px 0 16px}
++    article{border:1px solid var(--line);border-radius:12px;padding:22px}
++    h2{font-size:19px}
++    .source{color:var(--em-dark);font-weight:600;background:var(--em-tint);border-radius:6px;padding:10px 12px}
++    .hint{color:var(--gray);font-size:13px}
++    #result{min-height:22px;font-weight:600;color:var(--em-dark)}
++    #result.bad{color:var(--red)}
++    @media(max-width:480px){main{padding-top:18px}article{padding:14px}.btn{width:100%}}
++  </style>
++</head>
++<body>
++  <main>
++    <a href="./">← Услуги МФЦ</a>
++    <h1>Настройки</h1>
++    <article class="form">
++      <h2>DaData · Справочник организаций</h2>
++      <p>Поиск работодателя для справки-вызова и организации для гербовой справки.</p>
++      <p id="source" class="source" role="status">Загружаем настройки…</p>
++      <div class="f">
++        <label for="key">API-ключ DaData</label>
++        <input id="key" type="password" maxlength="256" placeholder="Вставьте новый API-ключ" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="hint" disabled>
++        <p id="hint" class="hint">Для проверки текущего ключа оставьте поле пустым. Сохранённое значение скрыто.</p>
++      </div>
++      <div class="row">
++        <button id="check" type="button" class="btn" disabled>Проверить подключение</button>
++        <button id="save" type="button" class="btn btn-go" disabled>Сохранить ключ</button>
++      </div>
++      <p id="result" role="status" aria-live="polite"></p>
++      <p class="hint">При сохранении сервер заново проверит оба способа поиска. Если проверка не пройдёт, настройки останутся прежними.</p>
++    </article>
++  </main>
++  <script src="static/dadata.js?v=1"></script>
++</body>
++</html>
 diff --git a/lk/dadata_party.py b/lk/dadata_party.py
 new file mode 100644
-index 0000000..f2d30d6
+index 0000000..9641cb0
 --- /dev/null
 +++ b/lk/dadata_party.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,187 @@
 +"""Асинхронный поиск работодателя. Данные заявлений в DaData не передаются."""
 +import asyncio
 +import re
@@ -105,8 +197,29 @@ index 0000000..f2d30d6
 +        self._capacity = capacity
 +        self._cache = OrderedDict()
 +        self._session = None
++        self._revision = 0
 +        self._locks = [asyncio.Lock() for _ in range(32)]
 +        self._retry_after = 0
++
++    @property
++    def configured(self):
++        return bool(self._token)
++
++    def set_token(self, token):
++        self._revision += 1
++        self._cache.clear()
++        self._retry_after = 0
++        self._token = token
++
++    async def probe(self, candidate=""):
++        probe = Directory(candidate or self._token)
++        try:
++            for method in (FIND, SUGGEST):
++                rows = await probe._request(method, {"query": "7707083893", "count": 5})
++                if not any(row["inn"] == "7707083893" and not row["blocked"] for row in rows):
++                    raise Unavailable()
++        finally:
++            await probe.close()
 +
 +    async def close(self):
 +        if self._session:
@@ -120,14 +233,16 @@ index 0000000..f2d30d6
 +            self._session = aiohttp.ClientSession(
 +                timeout=aiohttp.ClientTimeout(total=6, connect=3),
 +                connector=aiohttp.TCPConnector(limit=8),
-+                headers={"Authorization": "Token " + self._token, "Accept": "application/json"},
++                headers={"Accept": "application/json"},
 +            )
++        revision = self._revision
++        headers = {"Authorization": "Token " + self._token}
 +        try:
-+            async with self._session.post(BASE + method, json=params, allow_redirects=False) as resp:
-+                if resp.status in (401, 403, 429):
++            async with self._session.post(BASE + method, json=params, headers=headers, allow_redirects=False) as resp:
++                if revision == self._revision and resp.status in (401, 403, 429):
 +                    self._retry_after = monotonic() + 60
 +                if resp.status != 200:
-+                    raise Unavailable()
++                    raise Unavailable(resp.status)
 +                items = (await resp.json())["suggestions"]
 +                if not isinstance(items, list):
 +                    raise Unavailable()
@@ -143,7 +258,10 @@ index 0000000..f2d30d6
 +            if monotonic() < expiry:
 +                self._cache.move_to_end(key)
 +            else:
++                revision = self._revision
 +                rows = await self._request(method, dict(params, count=20 if method == FIND else 8))
++                if revision != self._revision:
++                    raise Unavailable()
 +                ttl = self._ttl if rows else min(self._ttl, 30)
 +                self._cache[key] = monotonic() + ttl, rows
 +                self._cache.move_to_end(key)
@@ -185,6 +303,101 @@ index 0000000..f2d30d6
 +        if len(inn) == 10 and not kpp and selected["branch_type"] != "MAIN":
 +            raise InvalidChoice()
 +        return {k: selected[k] for k in ("inn", "kpp", "ogrn", "name", "full", "address", "status")}
+diff --git a/lk/dadata_settings.py b/lk/dadata_settings.py
+new file mode 100644
+index 0000000..59f0e01
+--- /dev/null
++++ b/lk/dadata_settings.py
+@@ -0,0 +1,89 @@
++"""Локальная настройка DaData для одного экземпляра сервиса МФЦ."""
++import asyncio
++import os
++from pathlib import Path
++import re
++import tempfile
++
++from .dadata_party import Directory, Unavailable
++
++
++class SettingsError(Exception):
++    """Сообщение без содержимого запроса, пригодное для показа администратору."""
++
++
++class DaDataSettings:
++    def __init__(self, cfg, egrul):
++        self.eg = egrul
++        self.portal = bool(cfg.get("portal", {}).get("enabled"))
++        self.ids = {x.strip() for x in os.getenv("MFC_DADATA_ADMIN_IDS", "").split(",") if x.strip()}
++        self.path = Path(cfg["data_dir"]) / "secrets" / "dadata.token"
++        self.lock = asyncio.Lock()
++        self.source = "server" if self.eg.directory.configured else "none"
++        try:
++            token = self.path.read_text(encoding="ascii").strip()
++        except FileNotFoundError:
++            return
++        except (OSError, UnicodeError):
++            self.source = "error"
++            return
++        if self.valid(token):
++            self.activate(token)
++        else:
++            self.source = "error"
++
++    def allowed(self, user):
++        if self.portal:
++            return user["role"] == "student" and user["person"] in self.ids
++        return user["role"] == "admin"
++
++    @staticmethod
++    def valid(token):
++        return isinstance(token, str) and bool(re.fullmatch(r"[A-Za-z0-9._~-]{16,256}", token))
++
++    def status(self):
++        return {"configured": self.eg.directory.configured, "source": self.source}
++
++    def activate(self, token):
++        self.eg.directory.set_token(token)
++        self.eg.demo = False
++        self.source = "cabinet"
++
++    def persist(self, token):
++        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
++            tmp = Path(f.name)
++            try:
++                f.write(token.encode("ascii"))
++                f.flush()
++                os.fsync(f.fileno())
++                f.close()
++                os.replace(tmp, self.path)
++            finally:
++                tmp.unlink(missing_ok=True)
++
++    async def verify(self, candidate, save):
++        if not isinstance(candidate, str):
++            raise SettingsError("Проверьте формат API-ключа.")
++        token = candidate.strip()
++        if not token and (save or not self.eg.directory.configured):
++            raise SettingsError("Введите API-ключ DaData.")
++        if token and not self.valid(token):
++            raise SettingsError("Вставьте API-ключ без префикса Token и пробелов.")
++        async with self.lock:
++            try:
++                # Обе операции обходят кэш и не используют сведения о студентах.
++                await self.eg.directory.probe(token)
++            except Unavailable as exc:
++                if exc.args and exc.args[0] in (401, 403):
++                    raise SettingsError("DaData отказала в доступе. Проверьте ключ и суточный лимит.") from None
++                if exc.args and exc.args[0] == 429:
++                    raise SettingsError("Слишком много запросов. Повторите проверку позже.") from None
++                raise SettingsError("Нет ответа от DaData или не найдена контрольная организация.") from None
++            if save:
++                try:
++                    self.persist(token)
++                except OSError:
++                    raise SettingsError("Проверка пройдена, но записать ключ на сервер не удалось.") from None
++                self.activate(token)
++        return self.status()
 diff --git a/lk/egrul.py b/lk/egrul.py
 index ac43fd1..865a9c7 100644
 --- a/lk/egrul.py
@@ -310,18 +523,19 @@ index e0e82b7..9407a55 100644
          f'<div class="call-r">{u(e(person.get("fio_dat") or person["fio"]) + ",", "фамилия, имя, отчество (в дательном падеже)")}</div>'
          '<p class="call-p">допущенному к вступительным испытаниям/слушателю подготовительного отделения, образовательной организации '
 diff --git a/lk/web.py b/lk/web.py
-index 6c3f663..c8f36fe 100644
+index 6c3f663..b7bfef5 100644
 --- a/lk/web.py
 +++ b/lk/web.py
-@@ -13,6 +13,7 @@ from .auth import Auth
+@@ -13,6 +13,8 @@ from .auth import Auth
  from .catalog import LEVELS, STUDY_KINDS, Settings, clean_tpl
  from .db import DB, now
  from .egrul import Egrul
++from .dadata_settings import DaDataSettings, SettingsError
 +from .dadata_party import InvalidChoice, Unavailable
  from .onec import make_onec, OneCError, OneCUnavailable
  from .orders import Denied, Invalid, Orders
  
-@@ -36,6 +37,11 @@ async def mw(request, handler):
+@@ -36,6 +38,11 @@ async def mw(request, handler):
          return J({"error": "Запрос отклонён"}, 403)
      try:
          resp = await handler(request)
@@ -333,7 +547,76 @@ index 6c3f663..c8f36fe 100644
      except Invalid as e:
          resp = J({"error": "Проверьте поля формы", "errors": e.errors}, 422)
      except Denied as e:
-@@ -455,6 +461,7 @@ def make_app(cfg):
+@@ -64,6 +71,7 @@ def make_app(cfg):
+     onec = make_onec(cfg)
+     st = Settings(db)
+     eg = Egrul(cfg, db)
++    dadata = DaDataSettings(cfg, eg)
+     auth = Auth(cfg, db, onec)
+     od = Orders(cfg, db, st, onec, eg)
+     app = web.Application(middlewares=[mw], client_max_size=(max(cfg["uploads"]["max_total_mb"], 10) + 2) * 1024 * 1024)
+@@ -159,7 +167,7 @@ def make_app(cfg):
+ 
+     async def me(r):
+         u = user(r)
+-        out = {"role": u["role"], "name": u["name"], "demo": bool(cfg.get("demo")),
++        out = {"can_manage_dadata": dadata.allowed(u), "role": u["role"], "name": u["name"], "demo": bool(cfg.get("demo")),
+                "status": {k: list(v) for k, v in catalog.STATUS.items()}, "flows": catalog.FLOWS}
+         if u["role"] in ("staff", "admin"):
+             out["assistant_url"] = cfg.get("assistant_url") or ""
+@@ -191,6 +199,41 @@ def make_app(cfg):
+         items = [dict(x, allowed=catalog.extract_allowed(x, foreign)) for x in await od.prikazy(u["person"], r.query.get("program"))]
+         return J({"items": items})
+ 
++    def dadata_admin(r):
++        u = user(r)
++        if not dadata.allowed(u):
++            raise web.HTTPForbidden(text="Доступ запрещён")
++        return u
++
++    async def dadata_page(r):
++        dadata_admin(r)
++        return web.FileResponse(Path(__file__).with_name("dadata.html"), headers={"Cache-Control": "no-store"})
++
++    async def dadata_api(r):
++        u = dadata_admin(r)
++        if r.method in ("GET", "HEAD"):
++            return J(dadata.status())
++        if not (r.secure or str(cfg.get("public_url", "")).startswith("https://")):
++            return J({"error": "Для передачи ключа требуется HTTPS."}, 403)
++        if r.content_type != "application/json":
++            return J({"error": "Ожидается JSON."}, 415)
++        if r.content_length is None or r.content_length > 2048:
++            return J({"error": "Проверьте размер запроса."}, 400)
++        try:
++            body = json.loads(await r.read())
++        except (ValueError, UnicodeError):
++            body = None
++        if not isinstance(body, dict) or set(body) - {"token"}:
++            return J({"error": "Проверьте формат запроса."}, 400)
++        action = r.match_info["action"]
++        try:
++            result = await dadata.verify(body.get("token", ""), action == "save")
++        except SettingsError as exc:
++            db.audit(u["person"], u["role"], "dadata_" + action, "error", _ip(r))
++            return J({"error": str(exc)}, 422)
++        db.audit(u["person"], u["role"], "dadata_" + action, "ok", _ip(r))
++        return J(result)
++
+     async def orgs(r):
+         user(r)
+         return J({"items": await eg.search(r.query.get("q", ""))})
+@@ -414,6 +457,9 @@ def make_app(cfg):
+     R.add_post("/api/logout", logout)
+     R.add_get("/api/me", me)
+     R.add_get("/api/prikazy", prikazy)
++    R.add_get("/settings-dadata", dadata_page)
++    R.add_get("/api/settings/dadata", dadata_api)
++    R.add_post("/api/settings/dadata/{action:check|save}", dadata_api)
+     R.add_get("/api/orgs", orgs)
+     R.add_post("/api/preview", preview)
+     R.add_get("/api/orders", orders_list)
+@@ -455,6 +501,7 @@ def make_app(cfg):
          t = asyncio.create_task(loop())
          yield
          t.cancel()
@@ -341,23 +624,119 @@ index 6c3f663..c8f36fe 100644
          await onec.close()
      app.cleanup_ctx.append(background)
      return app
+diff --git a/static/dadata.js b/static/dadata.js
+new file mode 100644
+index 0000000..71dc2d3
+--- /dev/null
++++ b/static/dadata.js
+@@ -0,0 +1,72 @@
++"use strict";
++(() => {
++  const byId = id => document.getElementById(id);
++  const key = byId("key"), check = byId("check"), save = byId("save");
++  const result = byId("result"), source = byId("source");
++  let configured = false, busy = false, ready = false;
++  const labels = {
++    cabinet: "Ключ задан в личном кабинете",
++    server: "Ключ задан на сервере",
++    none: "Ключ ещё не задан",
++    error: "Не удалось прочитать сохранённый ключ. Укажите его заново."
++  };
++
++  function controls() {
++    key.disabled = busy || !ready;
++    check.disabled = key.disabled || (!configured && !key.value.trim());
++    save.disabled = key.disabled || !key.value.trim();
++  }
++
++  function report(message, error=false) {
++    result.textContent = message;
++    result.classList.toggle("bad", error);
++  }
++
++  async function run(action="") {
++    if (busy) return;
++    busy = true;
++    controls();
++    if (action) report(action==="check" ? "Проверяем подключение…" : "Проверяем и сохраняем…");
++    const options = {cache:"no-store", credentials:"same-origin", redirect:"error"};
++    if (action) {
++      options.method = "POST";
++      options.headers = {"Content-Type":"application/json","X-LK":"1"};
++      options.body = JSON.stringify({token:key.value.trim()});
++    }
++    const controller = new AbortController();
++    const timeout = setTimeout(()=>controller.abort(), 18000);
++    try {
++      const response = await fetch("api/settings/dadata"+(action ? "/"+action : ""),
++        {...options, signal:controller.signal});
++      const data = await response.json().catch(()=>({}));
++      if (!response.ok || !Object.hasOwn(data,"configured")) {
++        if (!action) source.textContent = "Настройки недоступны";
++        report(data.error || "Доступ закрыт. Войдите в ЛК заново.", true);
++        return;
++      }
++      configured = data.configured;
++      source.textContent = labels[data.source];
++      ready = true;
++      if (action==="save") {
++        key.value = "";
++        report("Ключ сохранён. Поиск организаций подключён.");
++      } else if (action==="check") {
++        report(key.value.trim() ? "Подключение работает. Новый ключ ещё не сохранён." : "Подключение работает.");
++      }
++    } catch {
++      if (!action) source.textContent = "Настройки недоступны";
++      report("Ответ сервера не получен. Обновите страницу и проверьте подключение.", true);
++    } finally {
++      clearTimeout(timeout);
++      busy = false;
++      controls();
++    }
++  }
++
++  key.addEventListener("input", ()=>{report(""); controls()});
++  check.onclick = ()=>run("check");
++  save.onclick = ()=>run("save");
++  window.addEventListener("pagehide", ()=>{key.value=""; controls()});
++  if (location.protocol==="https:") run();
++  else source.textContent = "Откройте настройки через HTTPS.";
++})();
 diff --git a/static/index.html b/static/index.html
-index 6522368..2e7b504 100644
+index 6522368..66f9d9a 100644
 --- a/static/index.html
 +++ b/static/index.html
-@@ -38,6 +38,6 @@
+@@ -22,6 +22,7 @@
+   </div></header>
+   <main class="wrap">
+     <div class="prog" id="progBox"><label for="prog">Зачётная книжка</label><select id="prog"></select></div>
++    <a class="btn btn-sm" hidden id="settingsLink" href="settings-dadata">Настройки</a>
+     <nav class="tabs" role="tablist">
+       <button class="tab-new" data-tab="new" role="tab" aria-selected="false" title="Подать заявку на справку, выписку или заявление"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Подать заявку</button>
+       <button data-tab="orders" role="tab" aria-selected="true">Мои заявки<em id="needN" hidden></em></button>
+@@ -38,6 +39,6 @@
  </div>
  <div class="sheet-bg" id="sheet" hidden><div class="sheet" id="sheetBody" role="dialog" aria-modal="true"></div></div>
  <div class="toast" id="toast" role="status" hidden></div>
 -<script src="static/lk.js?v=20261029h"></script>
-+<script src="static/lk.js?v=20261215-org"></script>
++<script src="static/lk.js?v=20261215-dadata"></script>
  </body>
  </html>
 diff --git a/static/lk.js b/static/lk.js
-index 077cbd1..d56ffe2 100644
+index 077cbd1..6a92ce2 100644
 --- a/static/lk.js
 +++ b/static/lk.js
-@@ -153,7 +153,7 @@ function openOrder(id){const o=ORDERS.find(x=>x.id===id);if(!o)return;const p=pr
+@@ -79,7 +79,8 @@ const progLabel=x=>(x.book?"Зачётная книжка № "+x.book+" — ":"
+ 
+ async function boot(){
+   try{ME=await api("api/me");if(ME.status)Object.assign(ST,ME.status);if(ME.flows)Object.assign(FLOW,ME.flows)}catch(e){if(e.status!==401){(document.getElementById("mfcApp")||document.body).innerHTML=`<p class="empty">${esc(e.message)}</p>`}return}
+-  if(ME.role!=="student"){return}
++  if(ME.can_manage_dadata && $("#settingsLink"))$("#settingsLink").hidden=false;
++  if(ME.role!=="student"){if(ME.can_manage_dadata)location.replace("settings-dadata");return}
+   await reload();render();if($("#vLogin"))$("#vLogin").hidden=true;$("#vApp").hidden=false;
+   clearInterval(boot.t);boot.t=setInterval(async()=>{await reload();if(!formState&&$("#sheet").hidden)render();else renderTop()},60000)}
+ /* заказы и уведомления — только по выбранной программе: программы ведутся раздельно */
+@@ -153,7 +154,7 @@ function openOrder(id){const o=ORDERS.find(x=>x.id===id);if(!o)return;const p=pr
      const end=isCur&&isFinal(o);
      return `<div class="${h&&!isCur?"t-ok":end?"t-end"+(s==="rej"?" bad":""):isCur?"t-cur":"t-wait"}"><i></i><div><b>${esc(statusLabel(o,s))}</b><span>${h?fmt(h.at):"ожидается"}</span></div></div>`}).join("");
    const kv=[["Программа",esc(`${p.book?"зачётная книжка № "+p.book+", ":""}${p.code||""} ${p.name||""}, ${p.course||""} курс`)]];
@@ -366,7 +745,7 @@ index 077cbd1..d56ffe2 100644
    else if(d.place)kv.push(["Для представления",esc(d.place)]);
    if(o.svc==="call"&&d.reason)kv.push(["Основание",esc(d.reason)]);
    if(o.svc==="call")kv.push(["Период вызова",`${fmt(d.from)} — ${fmt(d.to)}`]);
-@@ -234,10 +234,13 @@ function whoBlock(){const p=prog(),P=ME.person;
+@@ -234,10 +235,13 @@ function whoBlock(){const p=prog(),P=ME.person;
      ${p.form?`<dt>Форма обучения</dt><dd>${esc(nomin(p.form))}</dd>`:""}${p.basis?`<dt>Основа обучения</dt><dd>${esc(nomin(p.basis))}</dd>`:""}</dl>
      ${ME.partial?`<span class="note">Часть сведений (институт, форма и основа обучения) 1С пока не передаёт — в документе на их месте будут линии для заполнения.</span>`:""}
      <span class="note">Если здесь ошибка — не отправляйте заявку, напишите или позвоните в Студенческий МФЦ: ${mfcContacts()}</span></div>`}
@@ -383,7 +762,7 @@ index 077cbd1..d56ffe2 100644
  /* периоды справки-вызова из графика учебного процесса (1С); прошедшие не показываем */
  const callSched=()=>(prog().calls||[]).filter(x=>x.to>=isoD(new Date()));
  const callPeriods=()=>formState&&formState.reason?callSched().filter(x=>x.reason===formState.reason):[];
-@@ -302,7 +305,7 @@ function recalc(){const F=formState,c=F&&svcOf(F.svc);if(!c||!c.app)return;
+@@ -302,7 +306,7 @@ function recalc(){const F=formState,c=F&&svcOf(F.svc);if(!c||!c.app)return;
  function check(){const F=formState,c=svcOf(F.svc),E={};
    if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(F.email))E.email="Укажите почту — на неё придут уведомления о заявке";
    const K=F.svc==="study"?ME.kinds[F.kind]:null;
@@ -392,7 +771,7 @@ index 077cbd1..d56ffe2 100644
    if(F.svc==="call"){if(!F.reason)E.reason="Выберите основание вызова из списка";else if(callPeriods().length){if(!F.call)E.call="Выберите период по графику учебного процесса"}
      else{if(!F.from)E.from="Укажите дату начала";if(!F.to)E.to="Укажите дату окончания";if(F.from&&F.to&&F.to<F.from)E.to="Дата окончания раньше даты начала"}}
    if(["income","income2"].includes(F.svc)){if(!F.from)E.from="Выберите месяц";if(!F.to)E.to="Выберите месяц";if(F.from&&F.to&&F.from>F.to)E.from="Начало периода позже окончания"}
-@@ -315,7 +318,7 @@ function check(){const F=formState,c=svcOf(F.svc),E={};
+@@ -315,7 +319,7 @@ function check(){const F=formState,c=svcOf(F.svc),E={};
    if(c.app&&F.step===3&&!F.files.length&&!F.keep.length)E.files="Приложите подписанное заявление (PDF)";
    F.errors=E;return !Object.keys(E).length}
  function showErrors(){renderForm();const er=document.querySelector(".f.bad");if(er)er.scrollIntoView({block:"center",behavior:"smooth"})}
@@ -401,7 +780,7 @@ index 077cbd1..d56ffe2 100644
    fields:F.fields,email:F.email,phone:F.phone,keep_files:F.keep.map(f=>f.stored)}};
  function showPaper(html,title,confirm){const ecp=formState&&formState.svc==="study";
    openSheet(`<div class="sheet-h"><h2>${esc(title)}</h2><button class="x" data-x aria-label="Закрыть">×</button></div>
-@@ -339,7 +342,7 @@ async function submit(){const F=formState;if(F.busy)return;F.busy=true;renderFor
+@@ -339,7 +343,7 @@ async function submit(){const F=formState;if(F.busy)return;F.busy=true;renderFor
  $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
    const k=e.target.closest("[data-kind]");if(k){readForm();F.kind=k.dataset.kind;F.errors={};renderForm();return}
    const rm=e.target.closest("[data-rm]");if(rm){const id=rm.dataset.rm;if(id[0]==="k")F.keep.splice(+id.slice(1),1);else F.files.splice(+id.slice(1),1);renderForm();return}
@@ -410,7 +789,7 @@ index 077cbd1..d56ffe2 100644
    const b=e.target.closest("[data-a]");if(!b)return;const a=b.dataset.a;readForm();
    if(a==="back"){formState=null;render();return}
    if(a==="orgx"){F.org=null;renderForm();setTimeout(()=>{const x=$("#f_orgq");if(x)x.focus()},0);return}
-@@ -353,7 +356,7 @@ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
+@@ -353,7 +357,7 @@ $("#vNew").addEventListener("click",async e=>{const F=formState;if(!F)return;
  
  function innOk(s){if(!/^(\d{10}|\d{12})$/.test(s))return false;const d=s.split("").map(Number),c=w=>w.reduce((a,x,i)=>a+x*d[i],0)%11%10;
    return s.length===10?c([2,4,10,3,5,9,4,6,8])===d[9]:c([7,2,4,10,3,5,9,4,6,8])===d[10]&&c([3,7,2,4,10,3,5,9,4,6,8])===d[11]}
@@ -419,7 +798,7 @@ index 077cbd1..d56ffe2 100644
  $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
    if(e.target.id==="f_qty"&&+e.target.value>ME.limit){e.target.value=ME.limit;toast(`Не больше ${ME.limit} экземпляров в одной заявке`)}
    if(F.step===1&&svcOf(F.svc).app&&e.target.id&&e.target.id.startsWith("f_")){readForm()}
-@@ -361,16 +364,53 @@ $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
+@@ -361,16 +365,53 @@ $("#vNew").addEventListener("input",e=>{const F=formState;if(!F)return;
    if(e.target.id==="f_reason"&&F.svc==="call"){readForm();F.call="";delete F.errors.reason;delete F.errors.call;renderForm();return}
    if(e.target.id==="f_qty"){const n=Number(e.target.value),er=e.target.value===""?"":qtyErr(n),box=e.target.closest(".f");
      box.classList.toggle("bad",!!er);let s=box.querySelector(".err");if(er){if(!s){s=document.createElement("span");s.className="err";box.appendChild(s)}s.textContent=er}else if(s)s.remove();return}
@@ -669,3 +1048,150 @@ index 0000000..5f4ef41
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/tests/test_dadata_settings.py b/tests/test_dadata_settings.py
+new file mode 100644
+index 0000000..3e73b0a
+--- /dev/null
++++ b/tests/test_dadata_settings.py
+@@ -0,0 +1,141 @@
++"""Проверки через сессию портала и локальный имитатор DaData."""
++import copy
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from aiohttp import web
++from aiohttp.test_utils import TestClient, TestServer
++
++from lk import dadata_party
++from lk.config import DEFAULTS
++from lk.portal_sso import sign_ticket
++from lk.web import make_app
++from portal_run import build_app
++
++
++class AdminSettingsTests(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.path = Path(self.tmp.name) / "secrets" / "dadata.token"
++        self.cfg = copy.deepcopy(DEFAULTS)
++        self.cfg.update(data_dir=self.tmp.name, public_url="https://test.invalid/mfc/", base_path="/mfc")
++        self.cfg["portal"]["enabled"] = True
++        self.enterContext(patch.dict(os.environ, {"MFC_DADATA_ADMIN_IDS": "A1, A2",
++                                                  "MFC_PORTAL_SSO_SECRET": "x"*48}))
++        self.calls = []
++        self.good = "fixture-test-"+("a"*20)
++        self.other = "fixture-test-"+("b"*20)
++
++        async def handler(request):
++            self.calls.append((request.path, request.headers["Authorization"], await request.json()))
++            if request.headers["Authorization"] not in ("Token "+self.good, "Token "+self.other):
++                return web.json_response({}, status=403)
++            return web.json_response({"suggestions": [{"data": {
++                "inn": "7707083893", "kpp": "770001001", "ogrn": "1234567890123",
++                "state": {"status":"ACTIVE"}, "name":{"full_with_opf":"Тест"},
++                "branch_type":"MAIN"}}]})
++
++        fake = web.Application()
++        fake.router.add_post("/{method}/party", handler)
++        server = TestServer(fake)
++        await server.start_server()
++        self.addAsyncCleanup(server.close)
++        self.enterContext(patch.object(dadata_party, "BASE", str(server.make_url("/"))))
++        self.app = build_app(self.cfg)
++        self.client = TestClient(TestServer(self.app))
++        await self.client.start_server()
++        self.addAsyncCleanup(self.client.close)
++        self.url = "/mfc/api/settings/dadata"
++
++    async def login(self, person):
++        ticket = sign_ticket(person, "Тест", self.cfg)
++        resp = await self.client.post("/mfc/portal-exchange", headers={
++            "X-Requested-With":"portal", "Authorization":"Bearer "+ticket})
++        self.assertEqual(resp.status, 200)
++        return {"Cookie":"lk_s="+resp.cookies["lk_s"].value, "X-LK":"1"}
++
++    async def test_access(self):
++        self.assertEqual((await self.client.get(self.url)).status, 401)
++        ordinary = await self.login("A10")
++        for url in (self.url, "/mfc/settings-dadata"):
++            self.assertEqual((await self.client.get(url, headers=ordinary)).status, 403)
++        for action in ("/check","/save"):
++            response = await self.client.post(self.url+action, json={"token": self.good}, headers=ordinary)
++            self.assertEqual(response.status, 403)
++        admin = await self.login("A2")
++        self.assertEqual((await self.client.get("/mfc/settings-dadata", headers=admin)).status, 200)
++        self.assertEqual((await self.client.get("/mfc/staff", headers=admin)).status, 404)
++        del admin["X-LK"]
++        response = await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 403)
++        self.assertFalse(self.calls)
++
++    async def test_check_is_temporary(self):
++        admin = await self.login("A1")
++        response = await self.client.post(self.url+"/check", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertFalse((await response.json())["configured"])
++        self.assertFalse(self.path.exists())
++        self.assertEqual([x[0] for x in self.calls], ["/findById/party", "/suggest/party"])
++        for _, _, params in self.calls:
++            self.assertEqual(params, {"query":"7707083893", "count":5})
++
++    async def test_save_reload_and_rotate(self):
++        admin = await self.login("A1")
++        for token in (self.good, self.other):
++            response = await self.client.post(self.url+"/save", json={"token":token}, headers=admin)
++            self.assertEqual(response.status, 200)
++            self.assertEqual(await response.json(), {"configured":True,"source":"cabinet"})
++            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
++            result = await self.client.get("/mfc/api/orgs?q=7707083893", headers=admin)
++            self.assertEqual(result.status, 200)
++            self.assertEqual(self.calls[-1][1], "Token "+token)
++            self.assertEqual(self.calls[-1][2]["count"], 20)
++        await self.client.close()
++        app = make_app(self.cfg)
++        new = TestClient(TestServer(app))
++        await new.start_server()
++        self.addAsyncCleanup(new.close)
++        response = await new.get("/api/settings/dadata", headers=admin)
++        self.assertEqual(await response.json(), {"configured":True,"source":"cabinet"})
++        response = await new.post("/api/settings/dadata/check", json={}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertEqual(self.calls[-1][1], "Token "+self.other)
++        for record in app["db"].q("SELECT * FROM audit"):
++            self.assertNotIn("fixture-test-", str(dict(record)))
++
++    async def test_bad_key_preserves_active(self):
++        admin = await self.login("A1")
++        await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        for key in ("", "bad", "x"*32, ["test"], "z"*30+"\nheader"):
++            response = await self.client.post(self.url+"/save", json={"token":key}, headers=admin)
++            self.assertEqual(response.status, 422)
++            self.assertNotIn("x"*32, await response.text())
++        self.assertEqual(self.path.read_text(), self.good)
++        response = await self.client.post(self.url+"/check", json={}, headers=admin)
++        self.assertEqual(response.status, 200)
++        self.assertEqual(self.calls[-1][1], "Token "+self.good)
++
++    async def test_write_error(self):
++        admin = await self.login("A1")
++        with patch("lk.dadata_settings.os.replace", side_effect=OSError):
++            response = await self.client.post(self.url+"/save", json={"token":self.good}, headers=admin)
++        self.assertEqual(response.status, 422)
++        self.assertFalse(any(self.path.parent.iterdir()))
++        self.assertFalse((await (await self.client.get(self.url, headers=admin)).json())["configured"])
++
++    async def test_only_admin_outside_portal(self):
++        cfg = copy.deepcopy(self.cfg)
++        cfg["portal"]["enabled"] = False
++        app = make_app(cfg)
++        other = TestClient(TestServer(app))
++        await other.start_server()
++        self.addAsyncCleanup(other.close)
++        for role, status in (("admin",200), ("staff",403), ("student",403)):
++            session = app["auth"].start(dict(role=role, person="A1", name="Тест"))
++            result = await other.get("/api/settings/dadata", headers={"Cookie":"lk_s="+session})
++            self.assertEqual(result.status, status)
